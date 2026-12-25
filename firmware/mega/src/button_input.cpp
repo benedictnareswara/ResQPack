@@ -7,7 +7,7 @@
 namespace {
 bool gButtonRawState = false;
 bool gButtonStableState = false;
-unsigned long gButtonLastEdgeMs = 0;
+uint32_t gButtonLastEdgeMs = 0;
 }
 
 void initButtonInput() {

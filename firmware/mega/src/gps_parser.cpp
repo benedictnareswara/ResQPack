@@ -1,11 +1,13 @@
 // Accumulates Serial1 bytes into a line buffer and parses $GPRMC/$GNRMC only,
-// holding the latest valid fix for other modules to query.
+// holding the latest valid fix for other modules to query. A sentence without a
+// matching checksum is dropped: one flipped bit can move the rider by kilometres.
 #include "gps_parser.hpp"
 
-#include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #include "app_config.hpp"
+#include "line_checksum.hpp"
 
 namespace {
 
@@ -15,32 +17,54 @@ constexpr uint8_t MAX_RMC_TOKENS = 16;
 
 char gGpsLine[GPS_LINE_BUFFER_SIZE];
 size_t gGpsLinePos = 0;
-GpsFix gLatestFix = {false, 0.0f, 0.0f, 0};
+GpsFix gLatestFix = {false, 0, 0, 0};
 
-bool parseNmeaCoordinate(const char *coord, char hemi, float &outDegrees) {
-  if (coord == nullptr || coord[0] == '\0') {
+// Parses [d]ddmm.mmmmm into millionths of a degree using integers only. The field
+// must match the NMEA layout exactly, so a zero latitude on the equator is accepted
+// and a truncated number is not.
+bool parseNmeaCoordinate(const char *text, uint8_t degreeDigits, int32_t maxDegrees,
+                         int32_t &outE6) {
+  constexpr uint8_t MINUTE_DECIMALS = 5;
+
+  int32_t degrees = 0;
+  int32_t minutesE5 = 0;
+  for (uint8_t i = 0; i < degreeDigits + 2; i++) {
+    if (!isdigit(*text)) {
+      return false;
+    }
+    int32_t &target = (i < degreeDigits) ? degrees : minutesE5;
+    target = target * 10 + (*text++ - '0');
+  }
+  if (minutesE5 >= 60) {
     return false;
   }
 
-  const float raw = static_cast<float>(atof(coord));
-  if (raw <= 0.0f) {
+  if (*text == '.') {
+    text++;
+  }
+  for (uint8_t i = 0; i < MINUTE_DECIMALS; i++) {
+    minutesE5 *= 10;
+    if (isdigit(*text)) {
+      minutesE5 += *text++ - '0';
+    }
+  }
+  while (isdigit(*text)) {
+    text++;  // finer than a millionth of a degree
+  }
+  if (*text != '\0') {
     return false;
   }
 
-  const int wholeDegrees = static_cast<int>(raw / 100.0f);
-  const float minutes = raw - static_cast<float>(wholeDegrees * 100);
-  float decimal = static_cast<float>(wholeDegrees) + (minutes / 60.0f);
-
-  if (hemi == 'S' || hemi == 'W') {
-    decimal = -decimal;
-  }
-
-  outDegrees = decimal;
-  return true;
+  // One degree is 60 minutes, so 1e-5 minutes is a sixth of a millionth of a degree.
+  outE6 = degrees * 1000000L + (minutesE5 + 3) / 6;
+  return outE6 <= maxDegrees * 1000000L;
 }
 
 bool parseRmcLine(char *line, GpsFix &fix) {
-  if (strncmp(line, "$GPRMC", 6) != 0 && strncmp(line, "$GNRMC", 6) != 0) {
+  if (strncmp(line, "$GPRMC,", 7) != 0 && strncmp(line, "$GNRMC,", 7) != 0) {
+    return false;
+  }
+  if (!hasValidChecksum(line + 1)) {  // the '$' is not part of the checksum
     return false;
   }
 
@@ -62,29 +86,27 @@ bool parseRmcLine(char *line, GpsFix &fix) {
     return false;
   }
 
-  const char *status = tokens[2];
-  if (status == nullptr || status[0] != 'A') {
+  if (tokens[2][0] != 'A') {  // 'V' means the receiver has no fix
     return false;
   }
 
-  const char *latHem = tokens[4];
-  const char *lonHem = tokens[6];
-  if (latHem == nullptr || lonHem == nullptr || latHem[0] == '\0' || lonHem[0] == '\0') {
+  const char latHemisphere = tokens[4][0];
+  const char lonHemisphere = tokens[6][0];
+  if ((latHemisphere != 'N' && latHemisphere != 'S') ||
+      (lonHemisphere != 'E' && lonHemisphere != 'W')) {
     return false;
   }
 
-  float lat = 0.0f;
-  float lon = 0.0f;
-  if (!parseNmeaCoordinate(tokens[3], latHem[0], lat)) {
-    return false;
-  }
-  if (!parseNmeaCoordinate(tokens[5], lonHem[0], lon)) {
+  int32_t latitudeE6 = 0;
+  int32_t longitudeE6 = 0;
+  if (!parseNmeaCoordinate(tokens[3], 2, 90, latitudeE6) ||
+      !parseNmeaCoordinate(tokens[5], 3, 180, longitudeE6)) {
     return false;
   }
 
   fix.valid = true;
-  fix.latitude = lat;
-  fix.longitude = lon;
+  fix.latitudeE6 = (latHemisphere == 'S') ? -latitudeE6 : latitudeE6;
+  fix.longitudeE6 = (lonHemisphere == 'W') ? -longitudeE6 : longitudeE6;
   fix.updatedMs = millis();
   return true;
 }
@@ -107,12 +129,7 @@ void processGpsStream() {
 
     if (c == '\n') {
       gGpsLine[gGpsLinePos] = '\0';
-      if (gGpsLinePos > 6) {
-        GpsFix parsed = {false, 0.0f, 0.0f, 0};
-        if (parseRmcLine(gGpsLine, parsed)) {
-          gLatestFix = parsed;
-        }
-      }
+      parseRmcLine(gGpsLine, gLatestFix);
       gGpsLinePos = 0;
       continue;
     }

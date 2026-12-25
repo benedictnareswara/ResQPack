@@ -1,19 +1,33 @@
 #include <Arduino.h>
 #include <MQTT.h>
 #include <WiFi.h>
-#include <time.h>
+#include <sys/time.h>
 
-// UART link from Mega Serial2 -> ESP32 Serial2.
+#include "bridge_line.hpp"
+#include "event_queue.hpp"
+#include "payload.hpp"
+
+// UART link: Mega Serial2 <-> ESP32 Serial2.
 static const int BRIDGE_RX_PIN = 16;
 static const int BRIDGE_TX_PIN = 17;
 static const uint32_t BRIDGE_BAUD = 115200;
-static const size_t BRIDGE_LINE_BUFFER_SIZE = 180;
-static const uint32_t WIFI_RETRY_MS = 5000;
+// loop() can be stuck for about 23 s in one MQTT connect: 15 s for DNS, 3 s for TCP and
+// MQTT_TIMEOUT_MS for the broker's reply. The Mega sends at most some 5 KB in that time.
+static const size_t BRIDGE_RX_BUFFER_SIZE = 8192;
+// The Mega reports its health every 10 s, so this allows two lost lines.
+static const uint32_t MEGA_SILENT_MS = 30000;
+
+// The WiFi driver reconnects by itself. This is only for when it has given up, so it
+// must be long enough not to cut off a connection attempt that is still in progress.
+static const uint32_t WIFI_RETRY_MS = 30000;
 static const uint32_t MQTT_RETRY_MS = 4000;
+// The library's default is 1 s. A slow mobile link would miss that, and each miss closes
+// the connection and publishes the same event again.
+static const int MQTT_TIMEOUT_MS = 5000;
+// The broker declares the device dead after 1.5 times this.
+static const int MQTT_KEEPALIVE_S = 20;
 static const uint32_t HEARTBEAT_MS = 30000;
-static const size_t EVENT_QUEUE_CAPACITY = 24;
 static const uint32_t NTP_RETRY_MS = 5000;
-static const time_t MIN_VALID_EPOCH = 1700000000;
 
 // This gateway deliberately has no fallback coordinate. Coordinates are forwarded
 // exactly as the Mega sent them: the last known fix when one has gone stale, or 0,0
@@ -50,100 +64,58 @@ static const time_t MIN_VALID_EPOCH = 1700000000;
 #define DEVICE_ID "resqpack-esp32-01"
 #endif
 
+constexpr bool isPlainId(const char *id) {
+  return *id == '\0' || (((*id >= 'a' && *id <= 'z') || (*id >= 'A' && *id <= 'Z') || (*id >= '0' && *id <= '9') ||
+                          *id == '-' || *id == '_') &&
+                         isPlainId(id + 1));
+}
+static_assert(sizeof(DEVICE_ID) > 1 && sizeof(DEVICE_ID) - 1 <= MAX_DEVICE_ID_LENGTH && isPlainId(DEVICE_ID),
+              "DEVICE_ID must be 1 to 32 letters, digits, '-' or '_'");
+
 WiFiClient gNetClient;
 MQTTClient gMqttClient(1024);
 
-struct BridgeEvent {
-  uint32_t seq;
-  bool valid;
-  float lat;
-  float lon;
-  unsigned long ageMs;
-  float tiltDeg;
-  float accelG;
-  char eventType[20];
-  unsigned long receivedMs;
-};
+BridgeLineReader gBridgeReader;
+EventQueue gEventQueue;
 
-BridgeEvent gEventQueue[EVENT_QUEUE_CAPACITY];
-size_t gQueueHead = 0;
-size_t gQueueTail = 0;
-size_t gQueueCount = 0;
-uint32_t gDroppedEventCount = 0;
+// What the Mega last said about itself. All false while it is silent.
+bool gMegaAlive = false;
+BridgeHealth gHealth = {false, false};
+uint32_t gLastMegaLineMs = 0;
 
-unsigned long gLastWiFiAttemptMs = 0;
-unsigned long gLastMqttAttemptMs = 0;
-unsigned long gLastHeartbeatMs = 0;
-unsigned long gLastNtpAttemptMs = 0;
+// The values in the last status the broker confirmed.
+bool gReportedMegaAlive = false;
+bool gReportedSensorOk = false;
+bool gReportedGpsFix = false;
+
+uint32_t gLastWiFiAttemptMs = 0;
+uint32_t gLastMqttAttemptMs = 0;
+uint32_t gLastStatusMs = 0;
+uint32_t gLastNtpLogMs = 0;
 bool gNtpConfigured = false;
 bool gNtpSynced = false;
-bool gLoggedUnsyncedTsWarning = false;
 
-char gLine[BRIDGE_LINE_BUFFER_SIZE];
-size_t gLinePos = 0;
-
-// Topics and the Last Will payload live at file scope on purpose: the MQTT client
-// keeps pointers to the will buffers rather than copying them, so they must outlive
-// the setWill() call. Never build these on the stack.
 char gEventTopic[96];
 char gStatusTopic[96];
 char gWillPayload[96];
+char gClientId[MAX_DEVICE_ID_LENGTH + 8];
 
-bool isAcceptedEventType(const char *eventType) {
-  return strcmp(eventType, "MANUAL") == 0 ||
-         strcmp(eventType, "CRASH_CONFIRMED") == 0;
-}
-
-void buildTopics() {
+void buildNames() {
   snprintf(gEventTopic, sizeof(gEventTopic), "resqpack/v1/devices/%s/events", DEVICE_ID);
   snprintf(gStatusTopic, sizeof(gStatusTopic), "resqpack/v1/devices/%s/status", DEVICE_ID);
   snprintf(gWillPayload, sizeof(gWillPayload), "{\"device\":\"%s\",\"online\":0}", DEVICE_ID);
+
+  // A broker allows one connection per client id, so two boards that both kept the
+  // default DEVICE_ID would keep disconnecting each other. The first three bytes of
+  // the MAC are Espressif's own; only the last three, here the high ones, are unique.
+  const uint32_t chipId = static_cast<uint32_t>(ESP.getEfuseMac() >> 24) & 0xFFFFFF;
+  snprintf(gClientId, sizeof(gClientId), "%s-%06lx", DEVICE_ID, static_cast<unsigned long>(chipId));
 }
 
-// One shape for every status write (connect, heartbeat, Last Will) so the dashboard
-// only has to understand a single payload. Always published retained, so a dashboard
-// that loads later immediately learns the device's state.
-void buildStatusPayload(char *payload, size_t size, bool online) {
-  snprintf(payload,
-           size,
-           "{\"device\":\"%s\",\"online\":%d,\"wifi\":%d,\"queue\":%u,\"dropped\":%lu,\"uptime_ms\":%lu}",
-           DEVICE_ID,
-           online ? 1 : 0,
-           WiFi.status() == WL_CONNECTED ? 1 : 0,
-           static_cast<unsigned int>(gQueueCount),
-           static_cast<unsigned long>(gDroppedEventCount),
-           millis());
-}
-
-void enqueueEvent(const BridgeEvent &event) {
-  if (gQueueCount == EVENT_QUEUE_CAPACITY) {
-    // Drop oldest when full so latest critical events can still enter.
-    gQueueHead = (gQueueHead + 1) % EVENT_QUEUE_CAPACITY;
-    gQueueCount--;
-    gDroppedEventCount++;
-  }
-
-  gEventQueue[gQueueTail] = event;
-  gQueueTail = (gQueueTail + 1) % EVENT_QUEUE_CAPACITY;
-  gQueueCount++;
-}
-
-bool dequeueEvent(BridgeEvent &outEvent) {
-  if (gQueueCount == 0) {
-    return false;
-  }
-  outEvent = gEventQueue[gQueueHead];
-  gQueueHead = (gQueueHead + 1) % EVENT_QUEUE_CAPACITY;
-  gQueueCount--;
-  return true;
-}
-
-bool peekEvent(BridgeEvent &outEvent) {
-  if (gQueueCount == 0) {
-    return false;
-  }
-  outEvent = gEventQueue[gQueueHead];
-  return true;
+uint64_t epochMs() {
+  struct timeval now;
+  gettimeofday(&now, nullptr);
+  return static_cast<uint64_t>(now.tv_sec) * 1000ULL + static_cast<uint64_t>(now.tv_usec) / 1000ULL;
 }
 
 void printEvent(const BridgeEvent &event, const char *prefix) {
@@ -160,376 +132,237 @@ void printEvent(const BridgeEvent &event, const char *prefix) {
   Serial.print(event.lon, 6);
   Serial.print(" ageMs=");
   Serial.print(event.ageMs);
-  Serial.print(" tilt=");
-  Serial.print(event.tiltDeg, 2);
   Serial.print(" accelG=");
-  Serial.println(event.accelG, 3);
+  Serial.print(event.accelG, 3);
+  Serial.print(" sinceMs=");
+  Serial.println(event.sinceMs);
 }
 
-void buildEventJson(const BridgeEvent &event, char *json, size_t jsonSize) {
-  time_t nowSec = time(nullptr);
-  uint64_t tsMs = 0;
-  if (nowSec >= MIN_VALID_EPOCH) {
-    tsMs = static_cast<uint64_t>(nowSec) * 1000ULL;
-    gNtpSynced = true;
-    gLoggedUnsyncedTsWarning = false;
+void sendAck(uint32_t seq) {
+  char line[ACK_LINE_SIZE];
+  formatAck(seq, line);
+  Serial2.print(line);
+}
+
+void handleEvent(BridgeEvent &event) {
+  event.receivedMs = millis();
+  switch (gEventQueue.add(event)) {
+    case EnqueueResult::Queued:
+      printEvent(event, "RX");
+      break;
+    case EnqueueResult::AlreadyQueued:
+      break;
+    case EnqueueResult::AlreadyPublished:
+      // The Mega is still sending it, so the first ACK got lost.
+      sendAck(event.seq);
+      break;
+  }
+}
+
+void readBridge() {
+  while (Serial2.available() > 0) {
+    if (!gBridgeReader.push(static_cast<char>(Serial2.read()))) {
+      continue;
+    }
+
+    BridgeEvent event;
+    BridgeHealth health;
+    const BridgeLineType type = parseBridgeLine(gBridgeReader.line(), event, health);
+    if (type == BridgeLineType::Invalid) {
+      Serial.print("Unknown or invalid bridge line: ");
+      Serial.println(gBridgeReader.line());
+      continue;
+    }
+
+    gMegaAlive = true;
+    gLastMegaLineMs = millis();
+    if (type == BridgeLineType::Event) {
+      handleEvent(event);
+    } else {
+      gHealth = health;
+    }
+  }
+}
+
+void checkMegaSilence() {
+  const uint32_t nowMs = millis();
+  if (gMegaAlive && nowMs - gLastMegaLineMs > MEGA_SILENT_MS) {
+    gMegaAlive = false;
+    gHealth.sensorOk = false;
+    gHealth.gpsFix = false;
+    Serial.println("Mega: silent");
+  }
+}
+
+void ensureWiFiConnected() {
+  const uint32_t nowMs = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    // Counts the retry time from the moment the link drops.
+    gLastWiFiAttemptMs = nowMs;
+    return;
   }
 
-  // received_ms is the device's own monotonic clock. It is the only usable ordering
-  // signal before NTP syncs, when ts_ms is still 0.
-  snprintf(json, jsonSize,
-           "{\"device\":\"%s\",\"seq\":%lu,\"event\":\"%s\",\"valid\":%d,\"lat\":"
-           "%.6f,\"lon\":%.6f,\"ts_ms\":%llu,\"received_ms\":%lu,\"age_ms\":%lu,"
-           "\"accel_g\":%.3f}",
-           DEVICE_ID, static_cast<unsigned long>(event.seq), event.eventType,
-           event.valid ? 1 : 0, static_cast<double>(event.lat),
-           static_cast<double>(event.lon),
-           static_cast<unsigned long long>(tsMs),
-           static_cast<unsigned long>(event.receivedMs),
-           static_cast<unsigned long>(event.ageMs),
-           static_cast<double>(event.accelG));
+  if (nowMs - gLastWiFiAttemptMs < WIFI_RETRY_MS) {
+    return;
+  }
+  gLastWiFiAttemptMs = nowMs;
+
+  Serial.println("WiFi: still down, starting over");
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
 void ensureTimeSynced() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (gNtpSynced || WiFi.status() != WL_CONNECTED) {
     return;
   }
 
-  const unsigned long nowMs = millis();
+  const uint32_t nowMs = millis();
   if (!gNtpConfigured) {
     configTime(0, 0, "pool.ntp.org", "time.google.com");
     gNtpConfigured = true;
-    gLastNtpAttemptMs = nowMs;
+    gLastNtpLogMs = nowMs;
     Serial.println("NTP: configuration requested");
   }
 
-  const time_t nowSec = time(nullptr);
-  if (nowSec >= MIN_VALID_EPOCH) {
-    if (!gNtpSynced) {
-      gNtpSynced = true;
-      Serial.print("NTP: synced epoch=");
-      Serial.println(static_cast<unsigned long>(nowSec));
-    }
+  if (epochMs() >= MIN_VALID_EPOCH_MS) {
+    gNtpSynced = true;
+    Serial.println("NTP: synced");
     return;
   }
 
-  if (nowMs - gLastNtpAttemptMs >= NTP_RETRY_MS) {
-    gLastNtpAttemptMs = nowMs;
+  if (nowMs - gLastNtpLogMs >= NTP_RETRY_MS) {
+    gLastNtpLogMs = nowMs;
     Serial.println("NTP: waiting for valid time...");
   }
 }
 
-void publishHeartbeat() {
-  if (!gMqttClient.connected()) {
-    return;
-  }
-  if (millis() - gLastHeartbeatMs < HEARTBEAT_MS) {
-    return;
-  }
-  gLastHeartbeatMs = millis();
-
-  char payload[200];
-  buildStatusPayload(payload, sizeof(payload), true);
-  gMqttClient.publish(gStatusTopic, payload, true, 1);
+bool isOnline() {
+  return WiFi.status() == WL_CONNECTED && gMqttClient.connected();
 }
 
-void ensureWiFiConnected() {
-  if (WiFi.status() == WL_CONNECTED) {
+// Always retained, so a dashboard that loads later learns the device's state at once.
+void publishStatus() {
+  GatewayStatus status;
+  status.wifi = WiFi.status() == WL_CONNECTED;
+  status.queued = gEventQueue.size();
+  status.dropped = gEventQueue.dropped();
+  status.uptimeMs = millis();
+  status.mega = gMegaAlive;
+  status.sensor = gHealth.sensorOk;
+  status.gps = gHealth.gpsFix;
+
+  char payload[STATUS_JSON_SIZE];
+  buildStatusJson(DEVICE_ID, status, payload, sizeof(payload));
+  if (!gMqttClient.publish(gStatusTopic, payload, true, 1)) {
+    // The library closed the connection. The next one starts with a fresh status.
+    Serial.println("MQTT: status publish failed");
     return;
   }
-
-  if (millis() - gLastWiFiAttemptMs < WIFI_RETRY_MS) {
-    return;
-  }
-  gLastWiFiAttemptMs = millis();
-
-  Serial.println("WiFi: attempting connect...");
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  gLastStatusMs = millis();
+  gReportedMegaAlive = status.mega;
+  gReportedSensorOk = status.sensor;
+  gReportedGpsFix = status.gps;
 }
 
 void ensureMqttConnected() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (WiFi.status() != WL_CONNECTED || gMqttClient.connected()) {
     return;
   }
 
-  if (gMqttClient.connected()) {
+  const uint32_t nowMs = millis();
+  if (nowMs - gLastMqttAttemptMs < MQTT_RETRY_MS) {
     return;
   }
-
-  if (millis() - gLastMqttAttemptMs < MQTT_RETRY_MS) {
-    return;
-  }
-  gLastMqttAttemptMs = millis();
 
   Serial.println("MQTT: attempting connect...");
-  const bool connected =
-      gMqttClient.connect(DEVICE_ID, MQTT_USERNAME, MQTT_PASSWORD);
+  const bool connected = gMqttClient.connect(gClientId, MQTT_USERNAME, MQTT_PASSWORD);
+  // Taken after the call: a failed attempt can last longer than the retry time.
+  gLastMqttAttemptMs = millis();
   if (!connected) {
     Serial.println("MQTT: connect failed");
     return;
   }
 
   Serial.println("MQTT: connected");
-  char payload[200];
-  buildStatusPayload(payload, sizeof(payload), true);
-  gMqttClient.publish(gStatusTopic, payload, true, 1);
-  gLastHeartbeatMs = millis();
+  publishStatus();
 }
 
 void publishQueuedEvent() {
-  if (!gMqttClient.connected()) {
+  const BridgeEvent *event = gEventQueue.front();
+  if (event == nullptr || !isOnline()) {
     return;
   }
 
-  BridgeEvent event;
-  if (!peekEvent(event)) {
-    return;
-  }
-
-  char payload[420];
-  buildEventJson(event, payload, sizeof(payload));
-  if (!gNtpSynced && !gLoggedUnsyncedTsWarning) {
-    Serial.println("MQTT: time not synced yet, publishing ts_ms=0");
-    gLoggedUnsyncedTsWarning = true;
-  }
+  const uint64_t tsMs = triggerEpochMs(*event, millis(), epochMs());
+  char payload[EVENT_JSON_SIZE];
+  buildEventJson(DEVICE_ID, *event, tsMs, payload, sizeof(payload));
   Serial.print("MQTT payload: ");
   Serial.println(payload);
+
   // Retained: a dashboard opened after the crash still receives the latest incident.
-  const bool ok = gMqttClient.publish(gEventTopic, payload, true, 1);
-  if (!ok) {
+  // At QoS 1 publish() waits for the broker, so true means the broker has the event.
+  if (!gMqttClient.publish(gEventTopic, payload, true, 1)) {
     Serial.println("MQTT: publish failed, will retry");
     return;
   }
 
-  BridgeEvent emitted;
-  if (dequeueEvent(emitted)) {
-    printEvent(emitted, "MQTT published");
+  printEvent(*event, "MQTT published");
+  // Only here may the Mega forget the event. Until then a reset of this board loses
+  // nothing, because the Mega keeps sending it.
+  if (event->resendable) {
+    sendAck(event->seq);
   }
+  gEventQueue.markFrontPublished();
 }
 
-bool parseLegacyGpsLine(char *line, uint32_t &seq, bool &valid, float &lat,
-                        float &lon, unsigned long &ageMs) {
-  char *token = strtok(line, ",");
-  if (token == nullptr || strcmp(token, "GPS") != 0) {
-    return false;
-  }
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  seq = static_cast<uint32_t>(strtoul(token, nullptr, 10));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  valid = (atoi(token) == 1);
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  lat = static_cast<float>(atof(token));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  lon = static_cast<float>(atof(token));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  ageMs = static_cast<unsigned long>(strtoul(token, nullptr, 10));
-
-  return true;
-}
-
-bool parseEventLine(char *line, uint32_t &seq, bool &valid, float &lat,
-                    float &lon, unsigned long &ageMs, char *eventType,
-                    size_t eventTypeSize, float &tiltDeg, float &accelG) {
-  char *token = strtok(line, ",");
-  if (token == nullptr || strcmp(token, "EVT") != 0) {
-    return false;
-  }
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  seq = static_cast<uint32_t>(strtoul(token, nullptr, 10));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  strncpy(eventType, token, eventTypeSize - 1);
-  eventType[eventTypeSize - 1] = '\0';
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  valid = (atoi(token) == 1);
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  lat = static_cast<float>(atof(token));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  lon = static_cast<float>(atof(token));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  ageMs = static_cast<unsigned long>(strtoul(token, nullptr, 10));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  tiltDeg = static_cast<float>(atof(token));
-
-  token = strtok(nullptr, ",");
-  if (token == nullptr) {
-    return false;
-  }
-  accelG = static_cast<float>(atof(token));
-
-  return true;
-}
-
-bool parseAnyEventLine(char *line, BridgeEvent &event) {
-  uint32_t seq = 0;
-  bool valid = false;
-  float lat = 0.0f;
-  float lon = 0.0f;
-  unsigned long ageMs = 0;
-
-  if (strncmp(line, "EVT,", 4) == 0) {
-    float tiltDeg = 0.0f;
-    float accelG = 0.0f;
-    char eventType[20] = {0};
-    if (!parseEventLine(line, seq, valid, lat, lon, ageMs, eventType,
-                        sizeof(eventType), tiltDeg, accelG)) {
-      return false;
-    }
-    if (!isAcceptedEventType(eventType)) {
-      return false;
-    }
-    event.seq = seq;
-    event.valid = valid;
-    event.lat = lat;
-    event.lon = lon;
-    event.ageMs = ageMs;
-    event.tiltDeg = tiltDeg;
-    event.accelG = accelG;
-    strncpy(event.eventType, eventType, sizeof(event.eventType) - 1);
-    event.eventType[sizeof(event.eventType) - 1] = '\0';
-    event.receivedMs = millis();
-    return true;
-  }
-
-  if (strncmp(line, "GPS,", 4) == 0) {
-    if (!parseLegacyGpsLine(line, seq, valid, lat, lon, ageMs)) {
-      return false;
-    }
-    event.seq = seq;
-    event.valid = valid;
-    event.lat = lat;
-    event.lon = lon;
-    event.ageMs = ageMs;
-    event.tiltDeg = 0.0f;
-    event.accelG = 0.0f;
-    strncpy(event.eventType, "GPS_LEGACY", sizeof(event.eventType) - 1);
-    event.eventType[sizeof(event.eventType) - 1] = '\0';
-    event.receivedMs = millis();
-    return true;
-  }
-
-  return false;
-}
-
-void handleBridgeLine(char *line) {
-  if (line[0] == '\0') {
+void publishStatusWhenDue() {
+  if (!isOnline()) {
     return;
   }
-
-  BridgeEvent event;
-  if (parseAnyEventLine(line, event)) {
-    printEvent(event, "RX");
-    enqueueEvent(event);
-    return;
-  }
-
-  Serial.print("Unknown or invalid bridge line: ");
-  Serial.println(line);
-}
-
-void handleBridgeByte(char c) {
-  if (c == '\r') {
-    return;
-  }
-
-  if (c == '\n') {
-    gLine[gLinePos] = '\0';
-    handleBridgeLine(gLine);
-    gLinePos = 0;
-    return;
-  }
-
-  if (gLinePos < sizeof(gLine) - 1) {
-    gLine[gLinePos++] = c;
-  } else {
-    gLinePos = 0;
+  const uint32_t nowMs = millis();
+  const bool changed = gMegaAlive != gReportedMegaAlive || gHealth.sensorOk != gReportedSensorOk ||
+                       gHealth.gpsFix != gReportedGpsFix;
+  if (changed || nowMs - gLastStatusMs >= HEARTBEAT_MS) {
+    publishStatus();
   }
 }
 
 void setup() {
   Serial.begin(115200);
-#if defined(ARDUINO_ARCH_ESP32)
+  Serial2.setRxBufferSize(BRIDGE_RX_BUFFER_SIZE);  // Has no effect after begin().
   Serial2.begin(BRIDGE_BAUD, SERIAL_8N1, BRIDGE_RX_PIN, BRIDGE_TX_PIN);
-#else
-  Serial2.begin(BRIDGE_BAUD);
-#endif
 
-  buildTopics();
+  buildNames();
 
-  WiFi.mode(WIFI_STA);
   gMqttClient.begin(MQTT_BROKER, MQTT_PORT, gNetClient);
+  gMqttClient.setOptions(MQTT_KEEPALIVE_S, true, MQTT_TIMEOUT_MS);
 
   // Must be registered before any connect(). The broker publishes this on our behalf
   // if we drop off without a clean disconnect, which is how the dashboard learns a
   // device died rather than simply going quiet.
   gMqttClient.setWill(gStatusTopic, gWillPayload, true, 1);
 
-  delay(200);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  gLastWiFiAttemptMs = millis();
+
   Serial.println("ESP32 bridge MQTT gateway ready");
   Serial.print("Event topic:  ");
   Serial.println(gEventTopic);
   Serial.print("Status topic: ");
   Serial.println(gStatusTopic);
-  Serial.println("Waiting for Mega bridge packets and network connection...");
+  Serial.print("Client id:    ");
+  Serial.println(gClientId);
 }
 
 void loop() {
-  while (Serial2.available() > 0) {
-    handleBridgeByte(static_cast<char>(Serial2.read()));
-  }
-
+  readBridge();
+  checkMegaSilence();
   ensureWiFiConnected();
   ensureTimeSynced();
   gMqttClient.loop();
   ensureMqttConnected();
   publishQueuedEvent();
-  publishHeartbeat();
+  publishStatusWhenDue();
 }

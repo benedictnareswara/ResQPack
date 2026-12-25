@@ -40,12 +40,15 @@
   --border-subtle: #17181a;
 
   --text-primary: #f7f8f8;
-  --text-secondary: #8a8f98;
-  --text-muted: #62666d;
+  --text-secondary: #a3a8b0;
+  --text-muted: #878c95;
 
   /* Interaction only — focus rings and selection. */
-  --accent: #5e6ad2;
-  --accent-dim: rgba(94, 106, 210, 0.14);
+  --accent: #2f70d8;
+  --accent-dim: rgba(47, 112, 216, 0.16);
+
+  /* Behind white text. Darker than --accent-red, which is tuned for text on the dark UI. */
+  --alarm-fill: #c62f2f;
 
   /* Semantic only. Never decorative. */
   --accent-red: #eb5757;
@@ -79,11 +82,11 @@
   --transition: 120ms ease;
 
   /* Phone layout. --sheet-peek must stay numerically equal to MOBILE_SHEET_PEEK_PX in
-     app.jsx, which is what focusMapOnAlert pads the camera by. */
+     lib/config.js, which is what focusAlert pads the camera by. */
   --mobile-bar-h: 56px;
   /* Tall enough for the grabber, header, elapsed stat and the actions group — the four
      things the peek state has to show without a drag. Measured, not guessed. */
-  --sheet-peek: 252px;
+  --sheet-peek: 284px;
 
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -100,18 +103,17 @@
   --border-subtle: #edeef0;
 
   --text-primary: #16171a;
-  --text-secondary: #6b6f76;
-  --text-muted: #8a8f98;
+  --text-secondary: #55595f;
+  --text-muted: #696d74;
 
-  --accent: #5e6ad2;
-  --accent-dim: rgba(94, 106, 210, 0.1);
+  --accent-dim: rgba(47, 112, 216, 0.1);
 
-  --accent-red: #d93a3a;
-  --accent-red-dim: rgba(217, 58, 58, 0.09);
-  --accent-orange: #d96716;
-  --accent-orange-dim: rgba(217, 103, 22, 0.09);
-  --accent-green: #2f9e68;
-  --accent-green-dim: rgba(47, 158, 104, 0.09);
+  --accent-red: #c62f2f;
+  --accent-red-dim: rgba(198, 47, 47, 0.08);
+  --accent-orange: #a84a0b;
+  --accent-orange-dim: rgba(168, 74, 11, 0.09);
+  --accent-green: #1f7a4d;
+  --accent-green-dim: rgba(31, 122, 77, 0.09);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.1);
@@ -197,11 +199,6 @@ button {
   z-index: 100;
 }
 
-.top-nav-brand {
-  display: flex;
-  align-items: center;
-}
-
 .brand-title {
   font-size: var(--text-base);
   font-weight: 600;
@@ -223,7 +220,9 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: background var(--transition), color var(--transition);
+  transition:
+    background var(--transition),
+    color var(--transition);
 }
 
 .nav-btn:hover {
@@ -234,21 +233,6 @@ button {
 .nav-btn.active {
   color: var(--accent-orange);
   background: var(--accent-orange-dim);
-}
-
-.nav-btn-wide {
-  width: auto;
-  height: 28px;
-  padding: 0 var(--space-3);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--text-primary);
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-}
-
-.nav-btn-wide:hover {
-  background: var(--bg-card-hover);
 }
 
 .connection-indicator {
@@ -283,8 +267,8 @@ button {
   background: var(--accent-red);
 }
 
-.connection-dot.offline {
-  background: var(--text-muted);
+.connection-dot.fault {
+  background: var(--accent-orange);
 }
 
 /* ===== LEFT SIDEBAR ===== */
@@ -312,7 +296,6 @@ button {
   background: var(--bg-input);
   color: var(--text-primary);
   font-size: var(--text-sm);
-  outline: none;
   transition: border-color var(--transition);
 }
 
@@ -346,7 +329,9 @@ button {
   color: var(--text-secondary);
   font-size: var(--text-sm);
   font-weight: 450;
-  transition: color var(--transition), border-color var(--transition);
+  transition:
+    color var(--transition),
+    border-color var(--transition);
 }
 
 .sidebar-tab:hover {
@@ -385,7 +370,9 @@ button {
   border-radius: var(--radius-md);
   padding: var(--space-3);
   margin-bottom: var(--space-2);
-  transition: background var(--transition), border-color var(--transition);
+  transition:
+    background var(--transition),
+    border-color var(--transition);
 }
 
 .incident-card:hover {
@@ -456,10 +443,6 @@ button {
   font-weight: 450;
 }
 
-.incident-card.selected .meta-chip {
-  background: var(--bg-tertiary);
-}
-
 .meta-chip.warn {
   background: var(--accent-orange-dim);
   color: var(--accent-orange);
@@ -500,6 +483,24 @@ button {
   color: var(--text-muted);
 }
 
+.device-row.fault {
+  align-items: baseline;
+  border-color: var(--accent-orange);
+}
+
+.device-row-fault {
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.device-row-fault strong {
+  display: block;
+  font-weight: 600;
+  color: var(--accent-orange);
+}
+
 /* ===== HISTORY ===== */
 .history-card {
   display: flex;
@@ -515,6 +516,10 @@ button {
 
 .history-card:hover {
   background: var(--bg-card-hover);
+}
+
+.history-card.selected {
+  border-color: var(--accent);
 }
 
 .history-dot {
@@ -562,7 +567,7 @@ button {
   color: var(--text-secondary);
 }
 
-.history-badge.crash-confirmed {
+.history-badge.crash {
   color: var(--accent-red);
 }
 
@@ -576,7 +581,9 @@ button {
   border: 1px solid var(--border-color);
   color: var(--text-secondary);
   font-size: var(--text-xs);
-  transition: background var(--transition), color var(--transition);
+  transition:
+    background var(--transition),
+    color var(--transition);
 }
 
 .history-map-btn:hover {
@@ -598,7 +605,7 @@ button {
   flex: 1;
 }
 
-.empty-panel h4 {
+.empty-panel h2 {
   font-size: var(--text-base);
   font-weight: 500;
   color: var(--text-primary);
@@ -655,13 +662,13 @@ button {
   background: var(--accent-red-dim);
 }
 
-.status-chip.idle {
-  color: var(--accent-green);
-  background: var(--accent-green-dim);
+.status-chip.warn {
+  color: var(--accent-orange);
+  background: var(--accent-orange-dim);
 }
 
-.status-chip.subtle {
-  color: var(--text-secondary);
+button.status-chip:hover {
+  text-decoration: underline;
 }
 
 .coord-display {
@@ -678,7 +685,9 @@ button {
   border: 1px solid var(--border-color);
   color: var(--text-secondary);
   font-size: var(--text-xs);
-  transition: background var(--transition), color var(--transition);
+  transition:
+    background var(--transition),
+    color var(--transition);
 }
 
 .copy-btn:hover {
@@ -945,7 +954,7 @@ button {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.right-panel-header h3 {
+.right-panel-header h2 {
   font-size: var(--text-sm);
   font-weight: 500;
   letter-spacing: var(--tracking-tight);
@@ -1066,7 +1075,10 @@ button {
   border: 1px solid var(--border-color);
   color: var(--text-primary);
   background: var(--bg-tertiary);
-  transition: background var(--transition), border-color var(--transition);
+  text-decoration: none;
+  transition:
+    background var(--transition),
+    border-color var(--transition);
 }
 
 .action-btn:hover {
@@ -1141,10 +1153,11 @@ button {
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  width: max-content;
   max-width: min(520px, calc(100% - 24px));
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-md);
-  background: var(--accent-red);
+  background: var(--alarm-fill);
   color: #fff;
   box-shadow: var(--shadow-md);
 }
@@ -1153,6 +1166,10 @@ button {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+.alert-banner-text {
+  font-size: var(--text-xs);
 }
 
 .alert-banner strong {
@@ -1164,15 +1181,15 @@ button {
 .alert-banner-device {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  opacity: 0.9;
   overflow-wrap: anywhere;
 }
 
 .alert-banner-ack {
   flex-shrink: 0;
-  height: 26px;
+  margin-left: auto;
+  height: 32px;
   padding: 0 var(--space-3);
-  border: 1px solid rgba(255, 255, 255, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.7);
   border-radius: var(--radius-sm);
   color: #fff;
   font-size: var(--text-xs);
@@ -1201,8 +1218,13 @@ button {
 
 /* The recovery chip for a browser that refused to make a sound. Coloured as a warning
    rather than an alarm — nothing is wrong with the vest, only with this tab. */
-.nav-btn-wide.alert-blocked {
-  border-color: var(--accent-orange);
+.nav-btn.alert-blocked {
+  width: auto;
+  padding: 0 var(--space-3);
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  border: 1px solid var(--accent-orange);
   color: var(--accent-orange);
   background: var(--accent-orange-dim);
 }
@@ -1236,17 +1258,14 @@ button {
   opacity: 0;
   /* Slides up out of the bottom-right corner it is anchored to. */
   transform: translateY(6px);
-  transition: opacity var(--transition), transform var(--transition);
+  transition:
+    opacity var(--transition),
+    transform var(--transition);
 }
 
 .toast.show {
   opacity: 1;
   transform: translateY(0);
-}
-
-.toast.hiding {
-  opacity: 0;
-  transform: translateY(6px);
 }
 
 .toast-dot {
@@ -1258,13 +1277,17 @@ button {
   background: var(--accent-red);
 }
 
-.toast-dot.success {
+.toast.warn .toast-dot {
+  background: var(--accent-orange);
+}
+
+.toast.success .toast-dot {
   background: var(--accent-green);
 }
 
 /* The default toast is a status message; this one is the alarm. Across a room the two must
    not look alike, so the difference is field colour and rule weight, not just the dot. */
-.toast.critical {
+.toast.crash {
   border-color: var(--accent-red);
   border-left-width: 4px;
   /* Must be opaque. --accent-red-dim is a translucent rgba meant to tint a surface that is
@@ -1275,13 +1298,13 @@ button {
   background: color-mix(in srgb, var(--accent-red) 12%, var(--bg-secondary));
 }
 
-.toast.critical .toast-title {
+.toast.crash .toast-title {
   font-size: var(--text-base);
   font-weight: 600;
   color: var(--accent-red);
 }
 
-.toast.critical .toast-dot {
+.toast.crash .toast-dot {
   width: 8px;
   height: 8px;
   animation: alert-breathe 1.2s ease-in-out infinite;
@@ -1311,8 +1334,13 @@ button {
 }
 
 .toast-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -4px -4px 0 0;
   color: var(--text-muted);
-  padding: 2px;
   border-radius: var(--radius-sm);
   transition: color var(--transition);
 }
@@ -1322,28 +1350,21 @@ button {
 }
 
 /* ===== SETTINGS MODAL ===== */
-/* Above .toast-container (2000): a toast raised by saving must not cover the dialog
-   that raised it. */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 2100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-4);
-  background: rgba(0, 0, 0, 0.55);
-}
-
 .modal {
-  width: 100%;
+  width: calc(100% - 2 * var(--space-4));
   max-width: 460px;
   max-height: 90vh;
+  margin: auto;
   overflow-y: auto;
+  color: var(--text-primary);
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-md);
+}
+
+.modal::backdrop {
+  background: rgba(0, 0, 0, 0.55);
 }
 
 .modal-header {
@@ -1355,34 +1376,11 @@ button {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.modal-header h3 {
+.modal-header h2 {
   font-size: var(--text-base);
   font-weight: 600;
   letter-spacing: var(--tracking-tight);
   color: var(--text-primary);
-}
-
-.modal-close {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  background: transparent;
-  transition: background var(--transition), color var(--transition);
-}
-
-.modal-close:hover {
-  background: var(--bg-tertiary);
-  color: var(--text-primary);
-}
-
-.modal-body {
-  display: flex;
-  flex-direction: column;
 }
 
 .modal-section {
@@ -1396,7 +1394,7 @@ button {
   border-top: 1px solid var(--border-subtle);
 }
 
-.modal-section h4 {
+.modal-section h3 {
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-primary);
@@ -1430,8 +1428,7 @@ button {
   color: var(--text-secondary);
 }
 
-.field input,
-.field select {
+.field input {
   width: 100%;
   height: 30px;
   padding: 0 var(--space-2);
@@ -1441,16 +1438,10 @@ button {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
-  outline: none;
   transition: border-color var(--transition);
 }
 
-.field select {
-  font-family: var(--font-sans);
-}
-
-.field input:focus,
-.field select:focus {
+.field input:focus {
   border-color: var(--accent);
 }
 
@@ -1517,7 +1508,7 @@ button {
      keyframe edit cannot silently leave the alarm invisible for these users. */
   .alert-vignette,
   .alert-banner-pulse,
-  .toast.critical .toast-dot {
+  .toast.crash .toast-dot {
     opacity: 1;
   }
 
@@ -1661,8 +1652,9 @@ button {
     pointer-events: none;
   }
 
+  /* The sheet rests over the bottom of every list, so the last row has to scroll clear. */
   .sidebar-list {
-    overflow-y: auto;
+    padding-bottom: calc(var(--sheet-peek) + var(--space-4));
   }
 
   /* ===== ALERT SHEET ===== */
@@ -1684,7 +1676,14 @@ button {
     overscroll-behavior: contain;
   }
 
-  .right-panel.open {
+  /* With nothing selected there is nothing to peek at, and the list needs the room. The
+     hidden sheet must also leave the tab order. */
+  .right-panel.empty {
+    transform: translateY(calc(100% + var(--mobile-bar-h)));
+    visibility: hidden;
+  }
+
+  .right-panel.open:not(.empty) {
     transform: translateY(0);
   }
 
@@ -1710,6 +1709,7 @@ button {
 
   .right-panel-body .actions-group {
     order: -1;
+    margin-bottom: var(--space-5);
   }
 
   .sheet-grabber {
@@ -1763,12 +1763,14 @@ button {
     box-shadow: inset 0 2px 0 var(--accent);
   }
 
+  .mobile-bar-count.warn {
+    font-family: var(--font-sans);
+    color: var(--accent-orange);
+  }
+
   .mobile-bar-count {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-  }
-
-  .mobile-bar-count.critical {
     color: var(--accent-red);
   }
 
@@ -1780,28 +1782,44 @@ button {
     left: var(--space-2);
     right: var(--space-2);
     transform: none;
+    width: auto;
     max-width: none;
     z-index: 1400;
   }
 
   /* Touch targets */
   .nav-btn,
-  .copy-btn,
   .history-map-btn,
   .action-btn,
-  .sidebar-tab {
-    min-height: 36px;
+  .sidebar-tab,
+  .alert-banner-ack,
+  .toast-close {
+    min-width: 44px;
+    min-height: 44px;
   }
 
-  /* Top on the phone, not bottom: the bottom belongs to the sheet and the nav bar. Cleared
-     past the alert banner, which occupies the top of the screen whenever a toast worth
-     reading is on screen — overlapping the two made the alarm illegible. `bottom: auto`
-     releases the desktop anchor. */
+  .top-nav-actions {
+    gap: 0;
+  }
+
+  /* iOS zooms the page when a focused field is smaller than this. */
+  .search-bar input,
+  .field input {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  /* Top on the phone, not bottom: the bottom belongs to the sheet and the nav bar. */
   .toast-container {
-    top: 112px;
+    top: calc(48px + var(--space-2));
     bottom: auto;
     left: var(--space-3);
     right: var(--space-3);
+  }
+
+  /* The banner already says this, in the same place. */
+  .toast.crash {
+    display: none;
   }
 
   .toast {

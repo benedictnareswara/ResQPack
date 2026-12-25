@@ -2,30 +2,28 @@
 
 #include <Arduino.h>
 
+// Coordinates are in millionths of a degree. An AVR float holds about seven
+// digits, which would move a longitude like 106.840957 by up to four metres.
 struct GpsFix {
   bool valid;
-  float latitude;
-  float longitude;
-  unsigned long updatedMs;
+  int32_t latitudeE6;
+  int32_t longitudeE6;
+  uint32_t updatedMs;
 };
 
-struct MpuRawData {
-  int16_t ax;
-  int16_t ay;
-  int16_t az;
-  int16_t temp;
-  int16_t gx;
-  int16_t gy;
-  int16_t gz;
+struct AccelG {
+  float x;
+  float y;
+  float z;
 };
 
 enum AlertState {
   ALERT_STANDBY,
-  ALERT_CRASH_PENDING,
-  ALERT_CRASH_CONFIRMED
+  ALERT_PENDING,
+  ALERT_CONFIRMED
 };
 
-enum PendingSource {
-  PENDING_SOURCE_CRASH,
-  PENDING_SOURCE_MANUAL
+enum AlertSource {
+  ALERT_SOURCE_CRASH,
+  ALERT_SOURCE_MANUAL
 };

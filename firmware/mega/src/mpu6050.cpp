@@ -1,112 +1,133 @@
-// MPU6050 driver over the bit-banged bus: probes both possible addresses, wakes
-// the sensor, reads the 14-byte accel/temp/gyro burst, and converts acceleration
-// into a |g| magnitude.
+// A sensor that browns out wakes up asleep at +/-2 g and still acknowledges every
+// read, so success on the bus proves nothing. A reading only counts if it differs
+// from the one before (noise alone moves a live sensor by several counts) and the
+// configuration is read back every second.
 #include "mpu6050.hpp"
 
-#include <math.h>
+#include <string.h>
 
 #include "app_config.hpp"
 #include "i2c_bitbang.hpp"
 
 namespace {
 
-uint8_t gMpuAddress = MPU6050_DEFAULT_ADDRESS;
-bool gMpuReady = false;
-
-// MPU6050 register map (only the registers we use)
+constexpr uint8_t REG_CONFIG = 0x1A;
+constexpr uint8_t REG_ACCEL_CONFIG = 0x1C;
 constexpr uint8_t REG_ACCEL_XOUT_H = 0x3B;
-constexpr uint8_t REG_PWR_MGMT_1   = 0x6B;
-constexpr uint8_t REG_WHO_AM_I     = 0x75;
+constexpr uint8_t REG_PWR_MGMT_1 = 0x6B;
 
-// Expected WHO_AM_I value for genuine MPU6050
-constexpr uint8_t EXPECTED_WHO_AM_I = 0x68;
+struct RegisterValue {
+  uint8_t reg;
+  uint8_t value;
+};
 
-// PWR_MGMT_1 value to wake the sensor (clear SLEEP bit)
-constexpr uint8_t PWR_MGMT_WAKE = 0x00;
+// None of these is 0x00 or the power-on default, so neither a reset sensor nor a
+// data line stuck low can pass for a configured one.
+constexpr RegisterValue SETTINGS[] = {
+    {REG_PWR_MGMT_1, 0x01},    // awake, clocked from the gyro oscillator
+    {REG_CONFIG, 0x02},        // 94 Hz low-pass, just under half the sample rate
+    {REG_ACCEL_CONFIG, 0x18},  // +/-16 g
+};
+constexpr float G_PER_LSB = 1.0f / 2048.0f;
 
-// Burst read length: 3×accel + temp + 3×gyro = 14 bytes
-constexpr uint8_t SENSOR_DATA_LENGTH = 14;
+uint8_t gAddress = MPU6050_DEFAULT_ADDRESS;
+bool gConfigured = false;
+bool gHealthy = false;
+bool gRetryWaiting = false;
+uint32_t gLastAttemptMs = 0;
+uint32_t gLastConfigCheckMs = 0;
+uint32_t gLastGoodMs = 0;
+uint8_t gLastRaw[6] = {};
 
-// Temperature conversion constants from the MPU6050 datasheet
-constexpr float TEMP_SENSITIVITY = 340.0f;
-constexpr float TEMP_OFFSET_C    = 36.53f;
-
-bool detectMpuAddress(uint8_t &address) {
-  constexpr uint8_t candidates[] = {MPU6050_DEFAULT_ADDRESS, MPU6050_ALT_ADDRESS};
-  for (uint8_t i = 0; i < sizeof(candidates); i++) {
-    if (i2cProbeAddress(candidates[i])) {
-      address = candidates[i];
-      return true;
+bool settingsMatch() {
+  for (const RegisterValue &setting : SETTINGS) {
+    uint8_t value = 0;
+    if (!i2cReadBytes(gAddress, setting.reg, &value, 1) || value != setting.value) {
+      return false;
     }
   }
-  return false;
+  return true;
+}
+
+bool configure() {
+  i2cInit();  // also frees a sensor that was cut off in the middle of a byte
+  if (i2cProbeAddress(MPU6050_DEFAULT_ADDRESS)) {
+    gAddress = MPU6050_DEFAULT_ADDRESS;
+  } else if (i2cProbeAddress(MPU6050_ALT_ADDRESS)) {
+    gAddress = MPU6050_ALT_ADDRESS;
+  } else {
+    return false;
+  }
+
+  for (const RegisterValue &setting : SETTINGS) {
+    if (!i2cWriteRegister(gAddress, setting.reg, setting.value)) {
+      return false;
+    }
+  }
+  return settingsMatch();
+}
+
+void markFailed(const char *reason) {
+  gConfigured = false;
+  gHealthy = false;
+  gRetryWaiting = false;
+  Serial.print("MPU: ");
+  Serial.println(reason);
+}
+
+bool readFresh(AccelG &accel) {
+  uint8_t raw[sizeof(gLastRaw)];
+  if (!i2cReadBytes(gAddress, REG_ACCEL_XOUT_H, raw, sizeof(raw)) ||
+      memcmp(raw, gLastRaw, sizeof(raw)) == 0) {
+    return false;
+  }
+  memcpy(gLastRaw, raw, sizeof(raw));
+
+  const int16_t x = static_cast<int16_t>(raw[0] << 8 | raw[1]);
+  const int16_t y = static_cast<int16_t>(raw[2] << 8 | raw[3]);
+  const int16_t z = static_cast<int16_t>(raw[4] << 8 | raw[5]);
+  if (x == 0 && y == 0 && z == 0) {
+    return false;
+  }
+  accel = {x * G_PER_LSB, y * G_PER_LSB, z * G_PER_LSB};
+  return true;
 }
 
 }  // namespace
 
-bool initMpu6050() {
-  if (!detectMpuAddress(gMpuAddress)) {
-    Serial.println("No I2C device found at 0x68 or 0x69.");
-    Serial.println("Check wiring: SDA=20, SCL=21, GND common, and module power.");
-    gMpuReady = false;
+bool sampleMpu6050(AccelG &accel, uint32_t nowMs) {
+  if (!gConfigured) {
+    if (gRetryWaiting && nowMs - gLastAttemptMs < MPU_RETRY_INTERVAL_MS) {
+      return false;
+    }
+    gLastAttemptMs = nowMs;
+    gConfigured = configure();
+    gRetryWaiting = !gConfigured;
+    gLastConfigCheckMs = nowMs;
+    gLastGoodMs = nowMs;
+    Serial.println(gConfigured ? "MPU: configured" : "MPU: no answer, check SDA=20 SCL=21");
     return false;
   }
 
-  Serial.print("MPU candidate found at 0x");
-  Serial.println(gMpuAddress, HEX);
-
-  uint8_t whoAmI = 0;
-  if (!i2cReadBytes(gMpuAddress, REG_WHO_AM_I, &whoAmI, 1)) {
-    Serial.println("WHO_AM_I read failed.");
-    gMpuReady = false;
-    return false;
+  if (nowMs - gLastConfigCheckMs >= MPU_CONFIG_CHECK_INTERVAL_MS) {
+    gLastConfigCheckMs = nowMs;
+    if (!settingsMatch()) {
+      markFailed("settings lost");
+      return false;
+    }
   }
 
-  Serial.print("WHO_AM_I = 0x");
-  Serial.println(whoAmI, HEX);
-
-  if (whoAmI != EXPECTED_WHO_AM_I) {
-    Serial.println("Unexpected WHO_AM_I value.");
+  if (readFresh(accel)) {
+    gLastGoodMs = nowMs;
+    gHealthy = true;
+    return true;
   }
-
-  if (!i2cWriteRegister(gMpuAddress, REG_PWR_MGMT_1, PWR_MGMT_WAKE)) {
-    Serial.println("Failed to wake MPU6050.");
-    gMpuReady = false;
-    return false;
+  if (nowMs - gLastGoodMs >= MPU_DEAD_MS) {
+    markFailed("no live readings");
   }
-
-  Serial.println("MPU6050 awake. Streaming raw accel/gyro/temp...");
-  gMpuReady = true;
-  return true;
+  return false;
 }
 
-bool isMpuReady() {
-  return gMpuReady;
-}
-
-bool readMpuRaw(MpuRawData &data) {
-  uint8_t raw[SENSOR_DATA_LENGTH];
-  if (!i2cReadBytes(gMpuAddress, REG_ACCEL_XOUT_H, raw, SENSOR_DATA_LENGTH)) {
-    return false;
-  }
-
-  data.ax   = static_cast<int16_t>((raw[0]  << 8) | raw[1]);
-  data.ay   = static_cast<int16_t>((raw[2]  << 8) | raw[3]);
-  data.az   = static_cast<int16_t>((raw[4]  << 8) | raw[5]);
-  data.temp = static_cast<int16_t>((raw[6]  << 8) | raw[7]);
-  data.gx   = static_cast<int16_t>((raw[8]  << 8) | raw[9]);
-  data.gy   = static_cast<int16_t>((raw[10] << 8) | raw[11]);
-  data.gz   = static_cast<int16_t>((raw[12] << 8) | raw[13]);
-  return true;
-}
-
-float computeAccelMagnitudeG(const MpuRawData &data) {
-  const float ax = static_cast<float>(data.ax);
-  const float ay = static_cast<float>(data.ay);
-  const float az = static_cast<float>(data.az);
-  return sqrtf(ax * ax + ay * ay + az * az) / MPU_ACCEL_LSB_PER_G;
-}
-
-float rawTempToC(int16_t rawTemp) {
-  return static_cast<float>(rawTemp) / TEMP_SENSITIVITY + TEMP_OFFSET_C;
+bool isMpuHealthy() {
+  return gHealthy;
 }
