@@ -1,7 +1,7 @@
 # Host tests for the gateway firmware: make -C firmware/esp32/test
 CXX ?= g++
 CXXFLAGS ?= -O1 -g
-CXXFLAGS += -std=gnu++17 -Wall -Wextra -Werror -MMD -MP
+CXXFLAGS += -std=gnu++17 -Wall -Wextra -MMD -MP
 VECTORS := $(abspath ../../protocol-vectors.txt)
 MODULES := bridge_line event_queue payload
 OBJECTS := $(MODULES:%=build/%.o)

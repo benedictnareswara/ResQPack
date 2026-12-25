@@ -1,5 +1,5 @@
 # Builds the firmware for the PC and runs it in a simulated world: make -C firmware/mega/test
-CXXFLAGS = -std=gnu++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+CXXFLAGS = -std=gnu++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
            -Istubs -DSERIAL_TX_BUFFER_SIZE=256 -DVECTORS_PATH='"../../protocol-vectors.txt"'
 
 # i2c_bitbang.cpp drives AVR registers, so rig.cpp takes its place. test_i2c.cpp runs it

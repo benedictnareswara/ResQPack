@@ -135,4 +135,4 @@ easily push out a real crash.
 | `make -C firmware/link-test` | Both firmwares joined by a UART that loses and flips bytes, with ESP32 restarts |
 | `npm test` in `dashboard/` | Packet and delivery logic, and the whole page with a fake broker and fake audio |
 
-The firmware tests need only `make` and `g++`. None of them replaces a test on the vest.
+The firmware tests need only `make` and GCC. None of them replaces a test on the vest.

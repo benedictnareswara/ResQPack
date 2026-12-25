@@ -723,7 +723,7 @@ void testGps() {
     const std::string good = rmc("GPRMC,010203.00,A,0614.92308,S,10650.45742,E,0.1,,241226,,,A");
     CHECK(gives(good, -6248718, 106840957));
     std::string damaged = good;
-    damaged[24] ^= 1;
+    damaged.at(24) ^= 1;
     for (const std::string &bad : {
              damaged,
              std::string("$GPRMC,010203.00,A,0714.92308,S,10650.45742,E,0.1,,241226,,,A\r\n"),

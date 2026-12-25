@@ -173,7 +173,8 @@ make -C firmware/link-test     # both, over a UART that corrupts bytes
 cd dashboard && npm test
 ```
 
-The firmware tests need `make` and `g++`, no boards.
+The firmware tests need `make` and GCC, no boards. On macOS `g++` is really Clang, so install GCC and
+pass it, for example `make CXX=g++-14 -C firmware/mega/test`.
 
 ### Hardware
 

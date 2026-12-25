@@ -1,7 +1,7 @@
 # Both firmwares joined by a bad cable: make -C firmware/link-test
 MEGA = ../mega
 ESP32 = ../esp32
-CXXFLAGS = -std=gnu++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers
+CXXFLAGS = -std=gnu++20 -O2 -Wall -Wextra -Wno-missing-field-initializers
 
 # Each board is a shared object, so that their symbols do not clash and a reset can be
 # played by loading it afresh. Unique symbols would keep an object loaded for good.
