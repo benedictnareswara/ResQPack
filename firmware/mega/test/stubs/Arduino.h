@@ -19,6 +19,7 @@ constexpr uint8_t LED_BUILTIN = 13;
 
 uint32_t millis();
 void delay(uint32_t ms);
+void delayMicroseconds(unsigned int us);
 void pinMode(uint8_t pin, uint8_t mode);
 void digitalWrite(uint8_t pin, uint8_t level);
 int digitalRead(uint8_t pin);

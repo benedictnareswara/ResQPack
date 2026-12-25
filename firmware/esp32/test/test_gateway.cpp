@@ -194,16 +194,17 @@ void blockedConnectLosesNothing() {
   gBoard.losePublishes = 1;
   gBoard.connectBlocksMs = 23000;
   const uint64_t triggerMs = gBoard.clockMs + 10 - 5000;
-  // Four full outbox slots. The first copy of each fails; the rest pile up in the UART.
-  for (uint32_t i = 0; i < 10; i++) {
-    for (uint32_t seq = 1; seq <= 4; seq++) {
+  // The first copy of each fails to publish. The rest pile up in the UART, also through
+  // the connect that follows.
+  for (uint32_t i = 0; i < 25; i++) {
+    for (uint32_t seq = 1; seq <= 3; seq++) {
       send(eventLine(seq, 5000 + i * 1000), i * 1000);
     }
   }
   run(60000);
   CHECK_EQ(gBoard.uartLostBytes, 0u);
   const auto events = received(EVENTS);
-  CHECK_EQ(events.size(), 4u);
+  CHECK_EQ(events.size(), 3u);
   for (const auto &event : events) {
     CHECK_EQ(field(event, "ts_ms"), std::to_string(EPOCH_MS + triggerMs));
   }
@@ -248,20 +249,13 @@ void clockSyncedBetweenCrashAndPublish() {
   CHECK_EQ(field(received(EVENTS).at(0), "ts_ms"), std::to_string(EPOCH_MS + triggerMs));
 }
 
-void legacyLineIsPublishedWithoutAck() {
-  bootOnline();
-  send("EVT,12,CRASH_CONFIRMED,1,-6.248718,106.840957,842,0.00,3.214");
-  run(10);
-  CHECK_EQ(received(EVENTS).size(), 1u);
-  CHECK_EQ(gBoard.toMega, "");
-}
-
 void damagedLinesAreIgnored() {
   bootOnline();
   std::string damaged = eventLine(1, 5000);
   damaged[20] = '9';
   send(damaged);
   send("GPS,1,1,-6.248718,106.840957,842");
+  send("EVT,12,CRASH_CONFIRMED,1,-6.248718,106.840957,842,0.00,3.214");
   run(1000);
   CHECK_EQ(gBoard.messages.size(), 1u);
   CHECK_EQ(gBoard.toMega, "");
@@ -380,7 +374,6 @@ int main() {
       {"a line read late keeps its trigger time", lineReadLateKeepsItsTriggerTime},
       {"an unsynced clock sends 0", unsyncedClockSendsZero},
       {"clock synced between crash and publish", clockSyncedBetweenCrashAndPublish},
-      {"a line without checksum is published, not acknowledged", legacyLineIsPublishedWithoutAck},
       {"damaged lines are ignored", damagedLinesAreIgnored},
       {"status follows the Mega at once", statusFollowsTheMegaAtOnce},
       {"a change while offline is reported on reconnect", changeWhileOfflineIsReportedOnReconnect},

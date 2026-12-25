@@ -4,6 +4,7 @@
 // configuration is read back every second.
 #include "mpu6050.hpp"
 
+#include <math.h>
 #include <string.h>
 
 #include "app_config.hpp"
@@ -29,6 +30,7 @@ constexpr RegisterValue SETTINGS[] = {
     {REG_ACCEL_CONFIG, 0x18},  // +/-16 g
 };
 constexpr float G_PER_LSB = 1.0f / 2048.0f;
+constexpr float AVERAGE_WEIGHT = MPU_SAMPLE_INTERVAL_MS / 1000.0f;  // time constant 1 s
 
 uint8_t gAddress = MPU6050_DEFAULT_ADDRESS;
 bool gConfigured = false;
@@ -38,6 +40,8 @@ uint32_t gLastAttemptMs = 0;
 uint32_t gLastConfigCheckMs = 0;
 uint32_t gLastGoodMs = 0;
 uint8_t gLastRaw[6] = {};
+float gAverageG = 1.0f;
+uint32_t gLastPlausibleMs = 0;
 
 bool settingsMatch() {
   for (const RegisterValue &setting : SETTINGS) {
@@ -93,6 +97,16 @@ bool readFresh(AccelG &accel) {
   return true;
 }
 
+// An axis can fail on its own while the others keep every reading different.
+bool isPlausible(const AccelG &accel, uint32_t nowMs) {
+  const float magnitudeG = sqrtf(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
+  gAverageG += AVERAGE_WEIGHT * (magnitudeG - gAverageG);
+  if (gAverageG >= MPU_AVERAGE_MIN_G && gAverageG <= MPU_AVERAGE_MAX_G) {
+    gLastPlausibleMs = nowMs;
+  }
+  return nowMs - gLastPlausibleMs < MPU_IMPLAUSIBLE_MS;
+}
+
 }  // namespace
 
 bool sampleMpu6050(AccelG &accel, uint32_t nowMs) {
@@ -119,8 +133,12 @@ bool sampleMpu6050(AccelG &accel, uint32_t nowMs) {
 
   if (readFresh(accel)) {
     gLastGoodMs = nowMs;
-    gHealthy = true;
-    return true;
+    const bool plausible = isPlausible(accel, nowMs);
+    if (gHealthy && !plausible) {
+      Serial.println("MPU: implausible readings");
+    }
+    gHealthy = plausible;
+    return plausible;
   }
   if (nowMs - gLastGoodMs >= MPU_DEAD_MS) {
     markFailed("no live readings");

@@ -16,6 +16,8 @@ struct FakeMpu {
   bool wired = true;      // false: nothing on the bus
   bool dataStuckLow = false;
   bool frozen = false;    // answers, but the readings never change
+  bool everyOtherEmpty = false;  // a loose data line: every second reading is all zeros
+  int reads = 0;
   int attempts = 0;       // address probes, i.e. how often a set-up was tried
 
   uint8_t reg[128];

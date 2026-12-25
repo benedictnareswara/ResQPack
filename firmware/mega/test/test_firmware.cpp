@@ -9,10 +9,12 @@
 #include <functional>
 #include <set>
 
+#include "../src/bridge_link.hpp"
 #include "../src/bridge_protocol.hpp"
 #include "../src/crash_detector.hpp"
 #include "../src/gps_parser.hpp"
 #include "../src/line_checksum.hpp"
+#include "check.hpp"
 #include "rides.hpp"
 #include "rig.hpp"
 
@@ -20,16 +22,6 @@ namespace {
 
 constexpr unsigned int ALARM_HZ = 1760;
 constexpr unsigned int CHIRP_HZ = 880;
-
-bool failed = false;
-
-#define CHECK(condition)                                           \
-  do {                                                             \
-    if (!(condition)) {                                            \
-      printf("    %s:%d: %s\n", __FILE__, __LINE__, #condition);   \
-      failed = true;                                               \
-    }                                                              \
-  } while (0)
 
 int testsRun = 0;
 int testsFailed = 0;
@@ -74,6 +66,29 @@ bool sentOnly(const char *type) {
   return esp32.events.size() == 1 && field(esp32.events[0], 2) == type;
 }
 
+bool sensorReportedOk() { return field(esp32.health.back(), 1) == "1"; }
+
+// Runs up to `end` with 120 ms without the sensor every 2 s.
+void runWithLooseConnector(double end) {
+  while (seconds() < end) {
+    runUntil(seconds() + 1.88);
+    mpu.wired = false;
+    runUntil(seconds() + 0.12);
+    mpu.wired = true;
+  }
+}
+
+// Feeds the detector alone, for input that no fake sensor gives. Returns true if it
+// reported a crash.
+bool feed(uint32_t &now, const Vec &a, double forSeconds) {
+  Impact impact;
+  bool crashed = false;
+  for (const uint32_t end = now + static_cast<uint32_t>(forSeconds * 1000); now < end; now += 5) {
+    crashed |= updateCrashDetector(a.x, a.y, a.z, now, impact);
+  }
+  return crashed;
+}
+
 void receive(HardwareSerial &port, const std::string &text) {
   port.rx.insert(port.rx.end(), text.begin(), text.end());
 }
@@ -87,7 +102,9 @@ void testRides() {
       runUntil(ride.seconds);
       CHECK(esp32.events.size() == (ride.shouldAlarm ? 1u : 0u));
       CHECK(!ride.shouldAlarm || field(esp32.events[0], 2) == "CRASH_CONFIRMED");
-      CHECK(esp32.health.back() == "HLT,1,0*51");
+      for (size_t i = 1; i < esp32.health.size(); i++) {  // the first is sent before any reading
+        CHECK(field(esp32.health[i], 1) == "1");
+      }
     });
   }
 
@@ -162,16 +179,82 @@ void testRides() {
     CHECK(sentOnly("CRASH_CONFIRMED"));
   });
 
-  test("detector: weightless or all-zero input never looks like rest", [] {
-    Impact impact;
+  test("detector: only about 1 g says which way is up", [] {
+    const Vec hit = {0, 0, 9};
     uint32_t now = 0;
-    for (; now < 10000; now += 5) {
-      CHECK(!updateCrashDetector(0, 0, 1, now, impact));
+    CHECK(!feed(now, UP, 20));
+    for (const Vec &after : {Vec{0, 0, 0}, Vec{0, -0.3, 0}, Vec{0, -2, 0.5}}) {
+      CHECK(!feed(now, hit, 0.01));
+      CHECK(!feed(now, after, 12));
+      CHECK(!feed(now, UP, 5));
     }
-    CHECK(!updateCrashDetector(0, 0, 9, now, impact));
-    for (; now < 40000; now += 5) {
-      CHECK(!updateCrashDetector(0, 0, 0, now, impact));
+  });
+
+  test("detector: a long hard turn does not teach the riding posture", [] {
+    uint32_t now = 0;
+    CHECK(!feed(now, UP, 20));
+    CHECK(!feed(now, {0, 2.2, 0.8}, 20));
+    CHECK(!feed(now, {0, 0, 5}, 0.01));
+    for (int i = 0; i < 20; i++) {  // upright again, never still
+      CHECK(!feed(now, leaning(i % 2 == 0 ? 8 : -8), 0.5));
     }
+  });
+
+  test("detector: an impact ends the stillness before it", [] {
+    const Vec hit = {14, 0, 0};
+    uint32_t now = 0;
+    CHECK(!feed(now, UP, 20));
+    CHECK(!feed(now, hit, 0.005));
+    CHECK(!feed(now, UP, 8));
+    CHECK(!feed(now, hit, 0.005));
+    CHECK(!feed(now, UP, 9));
+    CHECK(feed(now, UP, 2));
+  });
+
+  test("detector: the peak of an earlier pothole is not reported", [&] {
+    Motion motion = {.poses = {{0, UPRIGHT, 0}, {39.7, ON_SIDE, 0.4}},
+                     .hits = {{20, 30, 10, UP}, {40, 25, 4, {0, -1, 0}}},
+                     .shakes = {{0, 40, 0.1}},
+                     .sways = {{0, 40, 4, 5}}};
+    boot(motion);
+    runUntil(60);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
+    CHECK(stod(field(esp32.events[0], 8)) < 6);
+  });
+
+  test("detector: small bumps do not keep a severe pothole alive", [] {
+    // The last bump is at 76 s. The bike is parked 62 s after the pothole.
+    Motion motion = {.hits = {{20, 30, 9, UP}}, .shakes = {{0, 82, 0.1}}, .sways = {{0, 82, 4, 5}}};
+    for (double t = 28; t < 82; t += 8) {
+      motion.hits.push_back({t, 30, 2.5, UP});
+    }
+    boot(motion);
+    runUntil(110);
+    CHECK(esp32.events.empty());
+  });
+
+  test("detector: a peak from over a minute of bumps ago is not reported", [] {
+    Motion motion = {.poses = {{0, UPRIGHT, 0}, {99.7, ON_SIDE, 0.4}},
+                     .hits = {{20, 30, 9, UP}},
+                     .shakes = {{0, 100, 0.1}},
+                     .sways = {{0, 100, 4, 5}}};
+    for (double t = 28; t <= 100; t += 8) {
+      motion.hits.push_back({t, 30, 2.5, UP});
+    }
+    boot(motion);
+    runUntil(120);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
+    CHECK(stod(field(esp32.events[0], 8)) < 5);
+  });
+
+  test("detector: repeated jolts do not put the alarm off", [&] {
+    Motion motion = {.poses = {{0, UPRIGHT, 0}, {19.7, ON_SIDE, 0.4}}, .shakes = {{0, 20, 0.1}}};
+    for (double t = 20; t < 60; t += 2) {
+      motion.hits.push_back({t, 20, 3, {0, -1, 0}});
+    }
+    boot(motion);
+    runUntil(34);
+    CHECK(buzzerHz == ALARM_HZ);
   });
 }
 
@@ -188,7 +271,7 @@ void testSensor() {
     mpu.address = 0x69;
     boot();
     runUntil(1);
-    CHECK(esp32.health.back() == "HLT,1,0*51");
+    CHECK(sensorReportedOk());
   });
 
   test("sensor: absent at boot, chirps, recovers when plugged in", [] {
@@ -203,12 +286,12 @@ void testSensor() {
       before = buzzerHz;
     }
     CHECK(chirps == 3 || chirps == 4);
-    CHECK(esp32.health[0] == "HLT,0,0*50");
+    CHECK(field(esp32.health[0], 1) == "0");
     CHECK(mpu.attempts < 40);  // retries are paced
 
     mpu.wired = true;
     runUntil(14);
-    CHECK(esp32.health.back() == "HLT,1,0*51");
+    CHECK(sensorReportedOk());
     runUntil(20);
     CHECK(buzzerHz == 0);
   });
@@ -222,18 +305,18 @@ void testSensor() {
     test(std::string("sensor: ") + fault.first + ", reported within a second", [&] {
       boot({.shakes = {{0, 60, 0.1}}});
       runUntil(15);
-      CHECK(esp32.health.back() == "HLT,1,0*51");
+      CHECK(sensorReportedOk());
       fault.second();
       bool reported = false;
       while (seconds() < 16) {
         runUntil(seconds() + 0.01);
-        reported |= esp32.health.back() == "HLT,0,0*50";
+        reported |= !sensorReportedOk();
       }
       CHECK(reported);
       mpu.wired = true;
       mpu.frozen = mpu.dataStuckLow = false;
       runUntil(18);
-      CHECK(esp32.health.back() == "HLT,1,0*51");
+      CHECK(sensorReportedOk());
       CHECK(esp32.events.empty());
     });
   }
@@ -244,7 +327,7 @@ void testSensor() {
     mpu.powerCycle();
     runUntil(14);
     CHECK(mpu.reg[0x1C] == 0x18 && mpu.reg[0x6B] == 0x01);
-    CHECK(esp32.health.back() == "HLT,1,0*51");
+    CHECK(sensorReportedOk());
     runUntil(45);
     CHECK(sentOnly("CRASH_CONFIRMED"));
   });
@@ -257,12 +340,96 @@ void testSensor() {
     CHECK(sentOnly("CRASH_CONFIRMED"));
   });
 
+  test("sensor: brownout just before the impact, posture afterwards is enough", [] {
+    boot(rideNamed("crash onto the side, rider writhing"));
+    runUntil(19.99);
+    mpu.powerCycle();
+    runUntil(45);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
+  });
+
   test("sensor: range lost while still awake is noticed", [] {
     boot();
     runUntil(5);
     mpu.reg[0x1C] = 0;
     runUntil(6.2);
     CHECK(mpu.reg[0x1C] == 0x18);
+  });
+
+  test("sensor: loose connector after the crash", [] {
+    boot(rideNamed("crash onto the side, rider writhing"));
+    runUntil(19.2);
+    runWithLooseConnector(27);
+    CHECK(buzzerHz == ALARM_HZ);
+  });
+
+  test("sensor: away during the crash, posture afterwards is enough", [] {
+    boot(rideNamed("crash onto the side, rider writhing"));
+    runUntil(19);
+    mpu.wired = false;
+    runUntil(40);
+    CHECK(!sensorReportedOk());
+    mpu.wired = true;
+    runUntil(45);
+    CHECK(buzzerHz == ALARM_HZ);
+    runUntil(52);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
+    CHECK(fabs(stod(field(esp32.events[0], 8)) - 1) < 0.3);
+  });
+
+  test("sensor: away after the impact, the peak is kept", [] {
+    boot(rideNamed("crash onto the side, rider writhing"));
+    runUntil(20.1);
+    mpu.wired = false;
+    runUntil(35);
+    mpu.wired = true;
+    runUntil(48);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
+    CHECK(stod(field(esp32.events[0], 8)) > 8);
+  });
+
+  test("sensor: away while riding on, no alarm", [] {
+    boot(rideNamed("pothole, smooth road"));
+    runUntil(19);
+    mpu.wired = false;
+    runUntil(30);
+    mpu.wired = true;
+    runUntil(60);
+    CHECK(sensorReportedOk());
+    CHECK(esp32.events.empty());
+  });
+
+  for (const double stuckG : {-20.0, 3.0}) {
+    test("sensor: one axis stuck at " + std::to_string(stuckG) + " g is a fault", [&] {
+      boot({.shakes = {{0, 60, 0.1}}});
+      runUntil(15);
+      CHECK(sensorReportedOk());
+      mpu.motion = [&](double t) { return Vec{0.1 * sin(9 * t), stuckG, 1}; };
+      runUntil(24);
+      CHECK(!sensorReportedOk());
+      runUntil(35);
+      CHECK(!sensorReportedOk());
+      mpu.motion = [](double) { return UPRIGHT; };
+      runUntil(42);
+      CHECK(sensorReportedOk());
+      CHECK(esp32.events.empty());
+    });
+  }
+
+  test("sensor: upright axis dead is a fault", [] {
+    boot();
+    runUntil(5);
+    mpu.motion = [](double) { return Vec{0.1, 0.1, 0}; };
+    runUntil(13);
+    CHECK(!sensorReportedOk());
+  });
+
+  test("sensor: every other reading empty, crash still detected", [] {
+    boot(rideNamed("crash onto the side"));
+    runUntil(15);
+    mpu.everyOtherEmpty = true;
+    runUntil(45);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
   });
 
   test("sensor: failure and recovery leave a running alert alone", [] {
@@ -286,7 +453,7 @@ void testSensor() {
     mpu.wired = false;
     runUntil(45);
     CHECK(esp32.events.empty());
-    CHECK(esp32.health.back() == "HLT,0,0*50");
+    CHECK(!sensorReportedOk());
   });
 }
 
@@ -351,6 +518,15 @@ void testAlerts() {
     CHECK(field(esp32.events[1], 2) == "CRASH_CONFIRMED");
   });
 
+  test("alert: a second, harder hit raises the reported peak", [] {
+    Motion motion = rideNamed("crash onto the side");
+    motion.hits.push_back({22.5, 25, 15, {0, -1, 0}});
+    boot(motion);
+    runUntil(45);
+    CHECK(sentOnly("CRASH_CONFIRMED"));
+    CHECK(stod(field(esp32.events[0], 8)) > 13);
+  });
+
   test("alert: crash right after a cancelled one is delayed, not dropped", [] {
     // The first verdict comes at about 22 s, the second at about 25 s.
     Motion motion = rideNamed("crash onto the side");
@@ -369,6 +545,12 @@ void testAlerts() {
 }
 
 // ---- ESP32 link ----
+
+std::string withCrc(const std::string &body) {
+  char tail[8];
+  snprintf(tail, sizeof(tail), "*%04X\n", crc16(body.data(), body.data() + body.size()));
+  return body + tail;
+}
 
 void testLink() {
   test("link: event numbers continue from the EEPROM boot count", [] {
@@ -405,10 +587,12 @@ void testLink() {
     CHECK(stoi(field(esp32.events[0], 9)) > 59000);  // since_ms keeps counting
   });
 
-  test("link: outbox keeps the newest four events", [] {
+  test("link: a full outbox gives up the oldest button alert, never a crash", [] {
     esp32.online = false;
-    boot();
-    for (int i = 0; i < 6; i++) {
+    boot(rideNamed("crash onto the side"));
+    runUntil(32);  // the crash is event 1
+    pressButton();
+    for (int i = 0; i < 9; i++) {
       pressButton();
       runUntil(seconds() + 6);
       pressButton();
@@ -419,8 +603,23 @@ void testLink() {
     for (const std::string &event : esp32.events) {
       received.insert(field(event, 1));
     }
-    CHECK(esp32.events.size() == 4);
-    CHECK(received == std::set<std::string>({"65539", "65540", "65541", "65542"}));
+    CHECK(esp32.events.size() == 8);
+    CHECK(received == std::set<std::string>({"65537", "65540", "65541", "65542", "65543", "65544",
+                                             "65545", "65546"}));
+  });
+
+  test("link: a full outbox of crashes gives up the oldest", [] {
+    esp32.online = false;
+    boot();
+    for (int i = 0; i < 9; i++) {
+      queueBridgeEvent("CRASH_CONFIRMED", 5, millis());
+    }
+    queueBridgeEvent("MANUAL", 1, millis());
+    esp32.online = true;
+    runUntil(3);
+    CHECK(esp32.events.size() == 8);
+    CHECK(field(esp32.events[0], 1) == "65538");
+    CHECK(field(esp32.events[7], 2) == "CRASH_CONFIRMED");
   });
 
   test("link: an ACK that is damaged or for another event is ignored", [] {
@@ -429,7 +628,8 @@ void testLink() {
     runUntil(1);
     pressButton();
     runUntil(7);
-    receive(Serial2, "ACK,65537*56\nACK,65538*58\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxACK,65537*57\n");
+    receive(Serial2, "ACK,65537\nACK,65537*57\nACK,65537*53E4\n" + withCrc("ACK,65538") +
+                         std::string(32, 'x') + withCrc("ACK,65537"));
     esp32.online = true;
     runUntil(9);
     CHECK(sentOnly("MANUAL"));
@@ -452,7 +652,7 @@ void testLink() {
       if (verdict != "ok") {
         continue;
       }
-      CHECK(hasValidChecksum(text.c_str()));
+      CHECK(hasValidCrc(text.c_str()));
       char line[BRIDGE_LINE_SIZE];
       if (kind == "ACK,") {
         acks++;

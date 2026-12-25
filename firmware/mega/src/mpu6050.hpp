@@ -10,5 +10,6 @@
 // Otherwise it may spend a few milliseconds setting the sensor up again.
 bool sampleMpu6050(AccelG &accel, uint32_t nowMs);
 
-// False until the first good reading, and again whenever readings stop.
+// False until the first good reading, and again whenever readings stop or
+// cannot be true.
 bool isMpuHealthy();

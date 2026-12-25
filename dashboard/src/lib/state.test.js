@@ -7,7 +7,15 @@ import {
   deviceFault,
   markStaleDevices,
 } from "./devices.js";
-import { acknowledge, addIncident, alertAnchor } from "./incidents.js";
+import { ledgerFromHistory } from "./delivery.js";
+import {
+  RESUME_ALARM_MS,
+  acknowledge,
+  addHistoryEntry,
+  addIncident,
+  alertAnchor,
+  reopenIncidents,
+} from "./incidents.js";
 import { parseHistory } from "./storage.js";
 import { formatElapsed } from "./format.js";
 
@@ -76,10 +84,67 @@ describe("open incidents", () => {
     expect(open[0].deviceId).toBe("vest");
   });
 
+  it("keeps an unhandled crash through a flood from invented devices", () => {
+    let open = addIncident([], incident(0));
+    let history = [incident(0)];
+    for (let id = 1; id < 500; id++) {
+      const fake = incident(id, `fake-${id}`);
+      open = addIncident(open, fake);
+      history = addHistoryEntry(history, fake, 100);
+    }
+    expect(open).toHaveLength(200);
+    expect(open[0].id).toBe(0);
+    expect(history).toHaveLength(100);
+    expect(history.at(-1).id).toBe(0);
+  });
+
+  it("gives up handled entries before unhandled ones", () => {
+    let open = [];
+    let history = [];
+    for (let id = 0; id < 20; id++) {
+      const entry = { ...incident(id), acknowledged: id === 5 };
+      open = addIncident(open, entry);
+      history = addHistoryEntry(history, entry, 20);
+    }
+    const kept = [...Array(21).keys()].filter((id) => id !== 5);
+    expect(addIncident(open, incident(20)).map((i) => i.id)).toEqual(kept);
+    const kept20 = addHistoryEntry(history, incident(20), 20).map((i) => i.id);
+    expect(kept20).toEqual(kept.reverse());
+  });
+
   it("acknowledges one or all", () => {
     const open = [incident(1), incident(2)];
     expect(acknowledge(open, 1).map((i) => i.acknowledged)).toEqual([true, false]);
     expect(acknowledge(open).map((i) => i.acknowledged)).toEqual([true, true]);
+  });
+
+  it("does not turn a legacy history entry into an acknowledged one", () => {
+    expect(acknowledge([{ id: 1 }])).toEqual([{ id: 1 }]);
+  });
+
+  it("reopens what a reload interrupted", () => {
+    const entry = (id, over) => ({
+      id,
+      key: `vest:${id}`,
+      deviceId: "vest",
+      status: "MANUAL",
+      seenMs: T0,
+      ...over,
+    });
+    const history = [
+      { id: 6, status: "RESOLVED", deviceId: "vest", resolves: 4 },
+      entry(5, { acknowledged: false }),
+      entry(4, { acknowledged: true }),
+      entry(3, { acknowledged: true }),
+      entry(2, { acknowledged: false, seenMs: T0 - RESUME_ALARM_MS }),
+      entry(1),
+    ];
+    const open = reopenIncidents(history, ledgerFromHistory(history), T0 + 1);
+    expect(open.map((i) => [i.id, i.event, i.acknowledged])).toEqual([
+      [2, "MANUAL", true],
+      [3, "MANUAL", true],
+      [5, "MANUAL", false],
+    ]);
   });
 
   it("anchors the clock to the trigger, never to the future", () => {
@@ -104,7 +169,7 @@ describe("parseHistory", () => {
   it("drops damaged entries and keeps the rest", () => {
     const stored = [null, 5, { id: 1 }, { ...good, lat: "a" }, { ...good, timestamp: "zz" }, good];
     expect(parseHistory(JSON.stringify(stored))).toEqual([
-      { ...good, anchorMs: T0, tsMs: T0, seenMs: T0, receivedMs: null, accelG: null },
+      { ...good, anchorMs: T0, tsMs: T0, seenMs: T0, receivedMs: null, accelG: null, ageMs: null },
     ]);
     for (const json of [null, "", "{", "{}", "null"]) expect(parseHistory(json)).toEqual([]);
   });

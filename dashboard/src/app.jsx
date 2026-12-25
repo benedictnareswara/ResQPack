@@ -88,13 +88,21 @@ export default function App() {
   }, [muted, fallback, demo]);
 
   const { incidents, history, receive, resolve, acknowledge } = useIncidents();
+  // Every alarm cue (siren, vignette, banner, marker rings, title) reads this one list, so
+  // they always agree on whether something still needs attention.
+  const unacknowledged = incidents.filter((incident) => !incident.acknowledged);
+  const alerting = unacknowledged.length > 0;
+
   const [devices, setDevices] = useState({});
   const map = useIncidentMap(incidents);
   const { focusAlert, flyTo } = map;
 
   const isMobile = useSyncExternalStore(subscribeToMobile, matchesMobile);
   const [activeTab, setActiveTab] = useState("active");
-  const [selectedIncidentId, setSelectedIncidentId] = useState(null);
+  // After a reload the newest alert is one click from Resolve again, as when it arrived.
+  const [selectedIncidentId, setSelectedIncidentId] = useState(
+    () => (unacknowledged.at(-1) ?? incidents.at(-1))?.id ?? null,
+  );
   const [selectedHistoryId, setSelectedHistoryId] = useState(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -124,11 +132,6 @@ export default function App() {
     const id = setInterval(tick, hasIncidents ? 1000 : DEVICE_SWEEP_MS);
     return () => clearInterval(id);
   }, [hasIncidents]);
-
-  // Every alarm cue (siren, vignette, banner, marker rings, title) reads this one list, so
-  // they always agree on whether something still needs attention.
-  const unacknowledged = incidents.filter((incident) => !incident.acknowledged);
-  const alerting = unacknowledged.length > 0;
 
   // The sequence number of a simulated alert still on its way to the broker and back. The
   // siren starts on the press, because the round trip is unbounded on a bad connection.

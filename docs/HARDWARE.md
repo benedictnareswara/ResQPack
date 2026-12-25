@@ -56,11 +56,12 @@ flowchart LR
 - Use a common ground between Mega, ESP32, GPS, MPU6050, and buzzer module.
 - Mega TX2 is 5V logic and ESP32 RX is 3.3V tolerant only. Use a level shifter or divider on Mega TX2 -> ESP32 RX2.
 - ESP32 TX2 (3.3V) to Mega RX2 is generally safe directly.
+- The firmware drives the buzzer with a tone: a steady 1760 Hz for an alert, and a short 880 Hz chirp every 3 s when the crash sensor fails. A passive buzzer plays both pitches. An active one has its own fixed pitch, so only the rhythm tells them apart.
 - If your buzzer is not a module with built-in driver transistor, drive it through a transistor and a flyback diode (for magnetic buzzers).
 
 ## Quick Bring-Up Check
 
 1. Power only Mega + MPU6050 first and confirm MPU detection over Serial Monitor.
 2. Add GPS and verify valid coordinates appear.
-3. Add ESP32 UART link and confirm ESP32 prints parsed EVT packets.
-4. Test button and buzzer state changes (MANUAL/CLEAR, CRASH flow).
+3. Add ESP32 UART link in both directions. The Mega prints `ESP ACK` once an event has reached the broker.
+4. Test button and buzzer state changes (press, cancel, press, let it run out, silence).

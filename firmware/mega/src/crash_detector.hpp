@@ -10,6 +10,7 @@
 struct Impact {
   float peakG;      // largest |a| of the episode; the +/-16 g range clips a hard crash
   uint32_t timeMs;  // last sample at or above IMPACT_G
+  // If the sensor was away during the crash: the |a| and the time when it came back.
 };
 
 // Feeds one sample. Returns true once per crash and fills `impact`.

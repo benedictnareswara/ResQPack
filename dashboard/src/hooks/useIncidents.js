@@ -5,13 +5,19 @@ import {
   ledgerFromHistory,
   recordDelivery,
 } from "../lib/delivery.js";
-import { acknowledge, addIncident, alertAnchor } from "../lib/incidents.js";
+import {
+  acknowledge,
+  addHistoryEntry,
+  addIncident,
+  alertAnchor,
+  reopenIncidents,
+} from "../lib/incidents.js";
 import { HISTORY_LIMIT, loadHistory, saveHistory } from "../lib/storage.js";
 
 // Open incidents, history, and the ledger of everything already delivered. The ledger is a ref
 // because each message must see the one before it, without waiting for a render.
 export function useIncidents() {
-  const [incidents, setIncidents] = useState([]);
+  const [loadedMs] = useState(Date.now);
   const [history, setHistory] = useState(loadHistory);
   const ledgerRef = useRef(null);
   const lastIdRef = useRef(0);
@@ -19,11 +25,14 @@ export function useIncidents() {
     ledgerRef.current = ledgerFromHistory(history);
     lastIdRef.current = history.reduce((max, entry) => Math.max(max, entry.id), 0);
   }
+  const [incidents, setIncidents] = useState(() =>
+    reopenIncidents(history, ledgerRef.current, loadedMs),
+  );
 
   useEffect(() => saveHistory(history), [history]);
 
   const addToHistory = useCallback(
-    (entry) => setHistory((prev) => [entry, ...prev].slice(0, HISTORY_LIMIT)),
+    (entry) => setHistory((prev) => addHistoryEntry(prev, entry, HISTORY_LIMIT)),
     [],
   );
 
@@ -34,6 +43,7 @@ export function useIncidents() {
       const { kind, record: known } = classifyDelivery(ledgerRef.current, packet, {
         retained,
         arrivalMs,
+        loadedMs,
       });
 
       const record = known ?? {
@@ -58,7 +68,12 @@ export function useIncidents() {
         acknowledged: kind !== "new",
       };
 
-      if (!known) {
+      if (known) {
+        // The window in which a further copy counts as a resend has to survive a reload.
+        setHistory((prev) =>
+          prev.map((entry) => (entry.id === known.id ? { ...entry, seenMs: arrivalMs } : entry)),
+        );
+      } else {
         recordDelivery(ledgerRef.current, record);
         addToHistory({
           id: record.id,
@@ -74,16 +89,17 @@ export function useIncidents() {
           clockSynced: packet.clockSynced,
           gpsValid: packet.gpsValid,
           accelG: packet.accelG,
+          ageMs: packet.ageMs,
           status: packet.event,
           restored: incident.restored,
+          acknowledged: incident.acknowledged,
         });
       }
-      // A known event returns to the open list after a reload, unless someone resolved it.
-      const isOpen = kind !== "stale" && !record.resolved;
+      const isOpen = !record.resolved;
       if (isOpen) setIncidents((prev) => addIncident(prev, incident));
       return { kind, incident, isOpen };
     },
-    [addToHistory],
+    [addToHistory, loadedMs],
   );
 
   const resolve = useCallback(
@@ -91,6 +107,7 @@ export function useIncidents() {
       const record = ledgerRef.current.find((known) => known.id === incident.id);
       if (record) record.resolved = true;
       setIncidents((prev) => prev.filter((open) => open.id !== incident.id));
+      setHistory((prev) => acknowledge(prev, incident.id));
       const nowMs = Date.now();
       addToHistory({
         id: ++lastIdRef.current,
@@ -109,10 +126,10 @@ export function useIncidents() {
     [addToHistory],
   );
 
-  const acknowledgeIncident = useCallback(
-    (id) => setIncidents((prev) => acknowledge(prev, id)),
-    [],
-  );
+  const acknowledgeIncident = useCallback((id) => {
+    setIncidents((prev) => acknowledge(prev, id));
+    setHistory((prev) => acknowledge(prev, id));
+  }, []);
 
   return { incidents, history, receive, resolve, acknowledge: acknowledgeIncident };
 }

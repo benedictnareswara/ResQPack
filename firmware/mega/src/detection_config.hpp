@@ -23,11 +23,18 @@ inline constexpr uint32_t STILL_HOLD_MS = 10000;
 // A hold has to begin this soon after the last impact, or the rider rode on.
 inline constexpr uint32_t ASSESS_MS = 10000;
 
+// Someone who was motionless and got nudged may start over for this long. It is also
+// how long a severe impact counts.
+inline constexpr uint32_t STILL_AGAIN_MS = 60000;
+
 // Samples are judged in averages over this long.
 inline constexpr uint32_t BUCKET_MS = 250;
 
-// A longer gap between samples breaks a hold: nobody saw what happened meanwhile.
+// A longer gap between samples can hide an impact, so the posture is checked after it.
 inline constexpr uint32_t SAMPLE_GAP_MS = 100;
+// A gap this long also breaks a hold. A loose connector or a brownout that is healed at
+// once stays below it.
+inline constexpr uint32_t HOLD_GAP_MS = 500;
 
 // Averaged acceleration of a body that is supported, not falling or braking. The
 // margin also covers the zero-g offset of the MPU6050.
@@ -46,3 +53,7 @@ inline constexpr uint32_t BASELINE_TAU_MS = 5000;
 inline constexpr uint32_t BASELINE_MIN_MS = 2000;
 inline constexpr float BASELINE_MIN_G = 0.85f;
 inline constexpr float BASELINE_MAX_G = 1.15f;
+
+// The posture an impact is judged against is this old. After a soft fall the rider may
+// slide for seconds before hitting something, and lying must not pass for riding.
+inline constexpr uint32_t BASELINE_AGE_MS = 10000;

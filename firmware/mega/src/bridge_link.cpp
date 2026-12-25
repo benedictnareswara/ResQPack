@@ -39,6 +39,30 @@ void removeSlot(uint8_t index) {
           (gOutboxCount - index) * sizeof(OutboxSlot));
 }
 
+bool isCrash(const char *type) {
+  return strcmp(type, "MANUAL") != 0;
+}
+
+// A full outbox gives up the oldest button alert, and an unsent crash only for a newer
+// crash. Returns false when `type` is what has to give way.
+bool makeRoomFor(const char *type) {
+  if (gOutboxCount < OUTBOX_SLOTS) {
+    return true;
+  }
+  Serial.println("ESP outbox full, one event dropped");
+  for (uint8_t i = 0; i < gOutboxCount; i++) {
+    if (!isCrash(gOutbox[i].event.type)) {
+      removeSlot(i);
+      return true;
+    }
+  }
+  if (!isCrash(type)) {
+    return false;
+  }
+  removeSlot(0);
+  return true;
+}
+
 bool sendLine(const char *line, size_t length) {
   if (Serial2.availableForWrite() < static_cast<int>(length)) {
     return false;
@@ -127,9 +151,8 @@ void initBridgeLink() {
 }
 
 void queueBridgeEvent(const char *type, float accelG, uint32_t triggerMs) {
-  if (gOutboxCount == OUTBOX_SLOTS) {
-    Serial.println("ESP outbox full, oldest event dropped");
-    removeSlot(0);
+  if (!makeRoomFor(type)) {
+    return;
   }
 
   const GpsFix &fix = getLatestFix();

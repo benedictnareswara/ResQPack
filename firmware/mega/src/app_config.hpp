@@ -28,9 +28,13 @@ inline constexpr uint32_t MPU_CONFIG_CHECK_INTERVAL_MS = 1000;
 inline constexpr uint32_t MPU_RETRY_INTERVAL_MS = 1000;
 // No new reading for this long means the sensor is dead, asleep or unplugged.
 inline constexpr uint32_t MPU_DEAD_MS = 200;
+// Over seconds a body averages 1 g. An average outside this range means a broken axis.
+inline constexpr float MPU_AVERAGE_MIN_G = 0.5f;
+inline constexpr float MPU_AVERAGE_MAX_G = 2.0f;
+inline constexpr uint32_t MPU_IMPLAUSIBLE_MS = 5000;
 
 // ESP32 link. An event is repeated until the ESP32 acknowledges it.
-inline constexpr uint8_t OUTBOX_SLOTS = 4;
+inline constexpr uint8_t OUTBOX_SLOTS = 8;
 inline constexpr uint8_t FAST_SEND_ATTEMPTS = 10;
 inline constexpr uint32_t FAST_RESEND_INTERVAL_MS = 1000;
 inline constexpr uint32_t SLOW_RESEND_INTERVAL_MS = 10000;

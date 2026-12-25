@@ -15,17 +15,13 @@ void keepEarlierTrigger(BridgeEvent &queued, const BridgeEvent &resend) {
 }  // namespace
 
 EnqueueResult EventQueue::add(const BridgeEvent &event) {
-  // The old format is never resent, and its numbers restart at 0 with the Mega. There,
-  // a number seen before means a new event, not a repeat.
-  if (event.resendable) {
-    BridgeEvent *queued = findQueued(event.seq);
-    if (queued != nullptr) {
-      keepEarlierTrigger(*queued, event);
-      return EnqueueResult::AlreadyQueued;
-    }
-    if (wasPublished(event.seq)) {
-      return EnqueueResult::AlreadyPublished;
-    }
+  BridgeEvent *queued = findQueued(event.seq);
+  if (queued != nullptr) {
+    keepEarlierTrigger(*queued, event);
+    return EnqueueResult::AlreadyQueued;
+  }
+  if (wasPublished(event.seq)) {
+    return EnqueueResult::AlreadyPublished;
   }
 
   if (count_ == EVENT_QUEUE_CAPACITY) {
@@ -45,12 +41,10 @@ void EventQueue::markFrontPublished() {
   if (count_ == 0) {
     return;
   }
-  if (events_[head_].resendable) {
-    published_[publishedNext_] = events_[head_].seq;
-    publishedNext_ = (publishedNext_ + 1) % PUBLISHED_MEMORY;
-    if (publishedCount_ < PUBLISHED_MEMORY) {
-      publishedCount_++;
-    }
+  published_[publishedNext_] = events_[head_].seq;
+  publishedNext_ = (publishedNext_ + 1) % PUBLISHED_MEMORY;
+  if (publishedCount_ < PUBLISHED_MEMORY) {
+    publishedCount_++;
   }
   removeFront();
 }
@@ -63,7 +57,7 @@ void EventQueue::removeFront() {
 BridgeEvent *EventQueue::findQueued(uint32_t seq) {
   for (size_t i = 0; i < count_; i++) {
     BridgeEvent &event = events_[(head_ + i) % EVENT_QUEUE_CAPACITY];
-    if (event.resendable && event.seq == seq) {
+    if (event.seq == seq) {
       return &event;
     }
   }

@@ -22,8 +22,8 @@ SplitDegrees splitDegrees(int32_t valueE6) {
 }
 
 size_t closeLine(char (&line)[BRIDGE_LINE_SIZE], int length) {
-  const uint8_t checksum = xorChecksum(line, line + length);
-  return length + snprintf(line + length, sizeof(line) - length, "*%02X\n", checksum);
+  const unsigned int checksum = crc16(line, line + length);
+  return length + snprintf(line + length, sizeof(line) - length, "*%04X\n", checksum);
 }
 
 }  // namespace
@@ -50,7 +50,7 @@ size_t formatHealthLine(char (&line)[BRIDGE_LINE_SIZE], bool sensorOk, bool gpsF
 }
 
 bool parseAckLine(const char *line, uint32_t &seq) {
-  if (strncmp(line, "ACK,", 4) != 0 || !hasValidChecksum(line)) {
+  if (strncmp(line, "ACK,", 4) != 0 || !hasValidCrc(line)) {
     return false;
   }
 

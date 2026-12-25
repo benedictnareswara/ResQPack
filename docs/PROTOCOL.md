@@ -1,147 +1,135 @@
-# Mega to ESP32 Bridge Protocol
+# Protocols
 
-## Transport
-- UART: Mega Serial2 <-> ESP32 Serial2
-- Baud: 115200
-- Framing: one CSV packet per line (`\n` terminated)
+Two format boundaries hold the system together: text lines over UART between the Mega and the ESP32,
+and JSON over MQTT between the ESP32 and the dashboard.
 
-## Event Packet (current)
-`EVT,<seq>,<event>,<valid>,<lat>,<lon>,<age_ms>,<tilt_deg>,<accel_g>`
+## UART: Mega ↔ ESP32
 
-Fields:
-- `seq`: monotonically increasing unsigned integer from Mega
-- `event`: `MANUAL` or `CRASH_CONFIRMED` (see "What actually reaches the network" below)
-- `valid`: `1` if GPS fix fresh, otherwise `0`
-- `lat`, `lon`: decimal degrees. When `valid=0` these are the **last known fix**, or `0,0` if the
-  device has never had one. Neither board substitutes anything for them — see "Who owns the
-  fallback position" below.
-- `age_ms`: age of GPS fix in milliseconds; `0` when invalid
-- `tilt_deg`: **always `0.00`.** Retained only so the field count stays at 9; the ESP32 parser
-  requires exactly 9 fields and dropping it would break the parse.
-- `accel_g`: acceleration magnitude in g. For a crash this is the *spike peak* captured when the
-  pattern completed, not the reading at publish time.
+Serial2 on both boards, 115200 baud, one message per line, ended by `\n`.
 
-## Changing this contract
+```
+EVT,<seq>,<event>,<valid>,<lat>,<lon>,<age_ms>,<tilt_deg>,<accel_g>,<since_ms>*<crc>     Mega → ESP32
+HLT,<sensor_ok>,<gps_fix>*<crc>                                                          Mega → ESP32
+ACK,<seq>*<crc>                                                                          ESP32 → Mega
 
-Three files implement it, and all three must move in the same commit:
+EVT,65537,CRASH_CONFIRMED,1,-6.248718,106.840957,842,0.00,7.214,7010*3D6E
+```
 
-| File | Role |
+`<crc>` is CRC-16/CCITT-FALSE over everything before the `*`, as four uppercase hex digits. A line
+without a valid one is dropped, and an event is then sent again. A garbled coordinate would send help
+to the wrong place.
+
+### Event fields
+
+| Field | Meaning |
 |---|---|
-| `firmware/mega/src/bridge_protocol.cpp` | writes the CSV line |
-| `firmware/esp32/src/main.cpp` (`parseEventLine()`) | parses the CSV, builds the JSON |
-| `dashboard/src/app.jsx` (`normalizeCrashPacket()`) | consumes the JSON |
+| `seq` | Upper 16 bits: how many times the Mega has booted, kept in EEPROM. Lower 16 bits: event number since boot, from 1. A number is therefore not reused after a restart. |
+| `event` | `CRASH_CONFIRMED` or `MANUAL`. Nothing else is accepted. |
+| `valid` | `1` if the GPS fix is fresh |
+| `lat`, `lon` | Decimal degrees. When `valid` is 0, the last known fix, or `0,0` if there never was one. |
+| `age_ms` | Age of the fix when the event was confirmed; `0` when invalid |
+| `tilt_deg` | Always `0.00`, reserved |
+| `accel_g` | For a crash, the largest peak of the impact, not the reading at the time of sending |
+| `since_ms` | Time from the impact or button press to *this* transmission. It grows with every resend, which is how the ESP32 can work out when the crash happened. |
 
-The ESP32 parser requires exactly nine fields, so adding or removing one breaks the parse rather
-than degrading it. Bump the topic version (`resqpack/v1/...`) for any change that is not
-backwards-compatible, and update this document in the same commit.
+### Delivery
 
-## Legacy Packet (migration support)
-`GPS,<seq>,<valid>,<lat>,<lon>,<age_ms>`
+- The Mega keeps up to eight unacknowledged events. It sends each one every second for ten tries, then
+  every ten seconds until it is acknowledged. When the outbox is full a button alert gives way before a
+  crash.
+- The ESP32 acknowledges only after the broker has confirmed the publish. If it restarts with events
+  in memory, the Mega still has them and sends them again.
+- A resend of an event that is still queued is ignored. A resend of one of the last 16 published
+  events is acknowledged again without publishing.
+- `HLT` goes out every 10 s, and at once when the crash sensor fails or recovers.
 
-ESP32 parser currently accepts both formats.
+`firmware/protocol-vectors.txt` lists lines that must be accepted and rejected. Both firmware test
+suites read it, so the two sides cannot drift apart unnoticed. Flash both boards from the same
+version: the ESP32 ignores a Mega that sends no checksum, and the dashboard then reports the vest
+controller as not responding.
 
-## MQTT Gateway Contract (ESP32)
-- Event topic: `resqpack/v1/devices/<device_id>/events`
-- Status topic: `resqpack/v1/devices/<device_id>/status`
+## MQTT: ESP32 → dashboard
 
-### Event payload (JSON)
-Published **retained** at QoS 1, so a dashboard connecting later immediately receives the most
-recent incident.
+All messages are retained and sent at QoS 1.
+
+### `resqpack/v1/devices/<device_id>/events`
 
 ```json
 {
   "device": "resqpack-esp32-01",
-  "seq": 12,
+  "seq": 65537,
   "event": "CRASH_CONFIRMED",
-  "valid": 0,
-  "lat": 0.000000,
-  "lon": 0.000000,
+  "valid": 1,
+  "lat": -6.248718,
+  "lon": 106.840957,
   "ts_ms": 1754236800000,
   "received_ms": 84213,
-  "age_ms": 0,
-  "accel_g": 3.214
+  "age_ms": 842,
+  "accel_g": 7.214
 }
 ```
 
-- `ts_ms` is wall-clock epoch milliseconds, or **`0` until NTP syncs**. Consumers must treat 0
-  (and any value below the epoch floor) as "clock not trusted" rather than as 1970.
-- `received_ms` is the ESP32's monotonic `millis()` at the moment the packet arrived from the
-  Mega. It is the only usable ordering signal before NTP sync.
-- `seq` is the firmware sequence number and is the correct deduplication key.
+- `ts_ms` is when the impact or button press happened, even if the event waited in a dead zone. It is
+  **`0` until the clock has synced**, which means "unknown" and never 1970.
+- `received_ms` is the ESP32's own uptime when the line arrived.
 
-### Status payload (JSON)
-One shape for all three status writes — connect, heartbeat, and Last Will — always published
-**retained** at QoS 1.
+Retained means a dashboard opened later still receives the most recent incident of each vest.
+
+### `resqpack/v1/devices/<device_id>/status`
 
 ```json
-{ "device": "resqpack-esp32-01", "online": 1, "wifi": 1, "queue": 0, "dropped": 0, "uptime_ms": 84213 }
+{ "device": "resqpack-esp32-01", "online": 1, "wifi": 1, "queue": 0, "dropped": 0, "uptime_ms": 84213,
+  "mega": 1, "sensor": 1, "gps": 1 }
 ```
 
-The Last Will is registered before connecting and carries `{"device":"<id>","online":0}`. The
-broker publishes it automatically if the ESP32 disconnects uncleanly, which is how a dashboard
-distinguishes a dead device from a quiet one. Because the will only fires after the broker's
-keepalive expires, consumers should additionally treat a device with no heartbeat for ~90 s as
-offline.
+Published on connect, every 30 s, and at once when `mega`, `sensor` or `gps` changes. `mega` is 1 if
+the Mega sent a valid line in the last 30 s. When it is 0, `sensor` and `gps` are 0 too and mean nothing.
 
-## What actually reaches the network
-Only `CRASH_CONFIRMED` and `MANUAL` are ever published. `CANCELED` and `CLEAR` are serial-log
-events on the Mega only — a cancelled alert transmits nothing at all. The ESP32 enforces the same
-allowlist in `isAcceptedEventType()`, so both boards agree independently.
-
-## ESP32 Reliability Rules
-- Queue incoming events while MQTT is disconnected (24 slots).
-- Replay queued events in FIFO order when MQTT reconnects.
-- Publish peeks at the head and only dequeues on success, so a failed publish is retried.
-- Queue is bounded; when full, drop oldest event and increment `dropped` counter.
-- Status heartbeat is published every 30 seconds while connected.
-- Coordinates are forwarded exactly as received. The gateway has no fallback position.
+The Last Will is `{"device":"<id>","online":0}`. It only fires after the broker's keepalive expires, so
+consumers should also treat a device that has been silent for 90 s as offline.
 
 ## Who owns the fallback position
-The **dashboard** does, and nothing else. When `valid=0` it substitutes an operator-configured
-default (Settings → Default location) for display, which is why changing where un-located alerts
-appear needs no reflash.
 
-The override is unconditional on `valid`, so a packet carrying a stale-but-real last known
-position is still displayed at the configured default. The reported position is never destroyed —
-it stays in the payload and in the dashboard's `incident.raw`.
+The **dashboard**, and nothing else. When `valid` is 0 it shows the alert at the location set under
+Settings → Default location. The reported position stays in the payload.
 
-Neither firmware may reintroduce a substitution. Two owners of this decision will drift apart, and
-the wire should keep saying what the GPS actually last saw.
+Neither firmware may substitute one. Two owners of this decision will drift apart, and the wire should
+keep saying what the GPS actually last saw.
 
-## Trigger Model on Mega
-Crash detection is a two-phase **pattern**, not a single threshold:
+## What reaches the network
 
-- Phase 1: acceleration spikes to >= `GFORCE_SPIKE_THRESHOLD_G` (2.5 g)
-- Phase 2: within `GFORCE_SPIKE_WINDOW_MS` (500 ms), it drops to <= `GFORCE_STOP_THRESHOLD_G`
-  (1.2 g)
-- Both phases completing = crash trigger. The spike peak is latched for reporting.
+Only `CRASH_CONFIRMED` and `MANUAL`. A cancelled alert transmits nothing. The states behind that:
 
-State machine (`STANDBY → CRASH_PENDING → CRASH_CONFIRMED`):
+- **Standby:** a detected crash or a button press sounds the alarm and opens the 5 s cancel window.
+- **Pending:** a press cancels, and nothing is sent. When the window runs out the event is sent.
+- **Confirmed:** the alarm stays on until a press silences it. That is local and sends nothing.
 
-- A crash trigger *or* a button press from standby enters `CRASH_PENDING`, buzzer on, and starts
-  the `CRASH_CANCEL_WINDOW_MS` (5 s) countdown.
-- Button press inside the window: cancel, buzzer off, return to standby, **publish nothing**.
-- Window expires: publish (`CRASH_CONFIRMED` or `MANUAL`), buzzer latches on until acknowledged.
-- Button press in `CRASH_CONFIRMED`: buzzer off, return to standby, publish nothing.
-- Cooldown after crash exit: `EVENT_COOLDOWN_MS` (3 s) before another crash can trigger.
+A crash outranks a button alert. If a tumbling rider presses the button, the crash takes the alert
+over with a fresh window. After a crash alert is cleared, a further crash waits 3 s and is then raised.
 
-All thresholds and timings live in `firmware/mega/src/app_config.hpp`.
-
-`updateSafetyStateMachine()` is called twice per loop — once every iteration, and again after each
-MPU sample. It is idempotent for `crashTrigger`, but **not for `buttonPressed`**: applying one
-press twice would start a countdown and instantly cancel it, or re-arm one just as it was cleared.
-The first call therefore owns the button edge and the second always receives `false`.
+How a crash is recognised is in [DETECTION.md](DETECTION.md).
 
 ## Serial test console (Mega)
-Enabled by `ENABLE_SERIAL_TEST_COMMANDS` in `firmware/mega/src/app_config.hpp` (default on). Type into the
-serial monitor at 115200:
+
+Only in the bench build: `pio run -e bench -t upload`. Never wear it. Type into the serial monitor at
+115200:
 
 | Key | Effect |
 |---|---|
-| `c` | Inject a crash trigger with a `TEST_INJECTED_CRASH_G` peak |
-| `b` | Inject a button press edge |
-| `s` | Print state, pending source, remaining countdown, MPU and GPS status |
+| `c` | Inject a crash |
+| `b` | Inject a button press |
+| `s` | Print the alert state and the remaining countdown |
 
-Injected events are indistinguishable from real ones downstream: they drive the same state machine
-and publish to the live broker. Works with no MPU attached, so the FSM can be exercised on a bare
-board. Set the flag to `0` for a build that will be worn rather than benched.
+Injected events cannot be told apart downstream: they go through the same state machine and out to the
+live broker. The console works with no MPU6050 attached.
+
+## Changing a format
+
+| Side | File |
+|---|---|
+| Mega writes and parses | `firmware/mega/src/bridge_protocol.cpp` |
+| ESP32 parses, builds JSON | `firmware/esp32/src/bridge_line.cpp`, `payload.cpp` |
+| Dashboard reads JSON | `dashboard/src/lib/packets.js`, `devices.js` |
+
+Change all sides, the vectors and this page in one commit. Bump the topic version
+(`resqpack/v1/...`) for anything an older dashboard could not read.

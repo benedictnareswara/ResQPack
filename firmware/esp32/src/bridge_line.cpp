@@ -6,36 +6,20 @@
 
 namespace {
 
-const size_t LEGACY_EVENT_FIELDS = 9;
 const size_t EVENT_FIELDS = 10;
 const size_t HEALTH_FIELDS = 3;
 const size_t MAX_DECIMAL_LENGTH = 20;
 
-uint8_t checksumOf(const char *text) {
-  uint8_t checksum = 0;
+// CRC-16/CCITT-FALSE as four uppercase hex digits.
+void checksumOf(const char *text, char (&hex)[5]) {
+  uint16_t crc = 0xFFFF;
   while (*text != '\0') {
-    checksum ^= static_cast<uint8_t>(*text++);
+    crc ^= static_cast<uint16_t>(static_cast<uint8_t>(*text++) << 8);
+    for (int bit = 0; bit < 8; bit++) {
+      crc = static_cast<uint16_t>((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1);
+    }
   }
-  return checksum;
-}
-
-int hexDigit(char c) {
-  if (c >= '0' && c <= '9') {
-    return c - '0';
-  }
-  if (c >= 'A' && c <= 'F') {
-    return c - 'A' + 10;
-  }
-  return -1;
-}
-
-bool checksumMatches(const char *body, const char *hex) {
-  if (strlen(hex) != 2) {
-    return false;
-  }
-  const int high = hexDigit(hex[0]);
-  const int low = hexDigit(hex[1]);
-  return high >= 0 && low >= 0 && checksumOf(body) == high * 16 + low;
+  snprintf(hex, sizeof(hex), "%04X", static_cast<unsigned int>(crc));
 }
 
 // Splits in place and keeps empty fields, which strtok would skip over. Returns the
@@ -113,17 +97,15 @@ bool isOnEarth(double lat, double lon) {
   return lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0;
 }
 
-bool parseEvent(char *fields[], bool hasChecksum, BridgeEvent &out) {
+bool parseEvent(char *fields[], BridgeEvent &out) {
   BridgeEvent event = BridgeEvent();
   double tiltDeg = 0.0;  // Always 0 on the wire. Checked for form, then ignored.
 
   if (!parseUint32(fields[1], event.seq) || !isAcceptedEventType(fields[2]) ||
       !parseFlag(fields[3], event.valid) || !parseDecimal(fields[4], event.lat) ||
       !parseDecimal(fields[5], event.lon) || !parseUint32(fields[6], event.ageMs) ||
-      !parseDecimal(fields[7], tiltDeg) || !parseDecimal(fields[8], event.accelG)) {
-    return false;
-  }
-  if (hasChecksum && !parseUint32(fields[9], event.sinceMs)) {
+      !parseDecimal(fields[7], tiltDeg) || !parseDecimal(fields[8], event.accelG) ||
+      !parseUint32(fields[9], event.sinceMs)) {
     return false;
   }
 
@@ -134,7 +116,6 @@ bool parseEvent(char *fields[], bool hasChecksum, BridgeEvent &out) {
   }
 
   strcpy(event.eventType, fields[2]);  // Fits: it is one of the accepted names.
-  event.resendable = hasChecksum;
   out = event;
   return true;
 }
@@ -149,22 +130,24 @@ BridgeLineType parseBridgeLine(const char *line, BridgeEvent &event, BridgeHealt
   strcpy(text, line);
 
   char *star = strchr(text, '*');
-  const bool hasChecksum = star != nullptr;
-  if (hasChecksum) {
-    *star = '\0';
-    if (!checksumMatches(text, star + 1)) {
-      return BridgeLineType::Invalid;
-    }
+  if (star == nullptr) {
+    return BridgeLineType::Invalid;
+  }
+  *star = '\0';
+  char expected[5];
+  checksumOf(text, expected);
+  if (strcmp(star + 1, expected) != 0) {
+    return BridgeLineType::Invalid;
   }
 
   char *fields[EVENT_FIELDS];
   const size_t count = splitFields(text, fields, EVENT_FIELDS);
 
-  if (strcmp(fields[0], "EVT") == 0 && count == (hasChecksum ? EVENT_FIELDS : LEGACY_EVENT_FIELDS)) {
-    return parseEvent(fields, hasChecksum, event) ? BridgeLineType::Event : BridgeLineType::Invalid;
+  if (strcmp(fields[0], "EVT") == 0 && count == EVENT_FIELDS) {
+    return parseEvent(fields, event) ? BridgeLineType::Event : BridgeLineType::Invalid;
   }
 
-  if (strcmp(fields[0], "HLT") == 0 && hasChecksum && count == HEALTH_FIELDS) {
+  if (strcmp(fields[0], "HLT") == 0 && count == HEALTH_FIELDS) {
     BridgeHealth parsed = BridgeHealth();
     if (parseFlag(fields[1], parsed.sensorOk) && parseFlag(fields[2], parsed.gpsFix)) {
       health = parsed;
@@ -178,7 +161,9 @@ BridgeLineType parseBridgeLine(const char *line, BridgeEvent &event, BridgeHealt
 void formatAck(uint32_t seq, char *out) {
   char body[ACK_LINE_SIZE];
   snprintf(body, sizeof(body), "ACK,%lu", static_cast<unsigned long>(seq));
-  snprintf(out, ACK_LINE_SIZE, "%.14s*%02X\n", body, static_cast<unsigned int>(checksumOf(body)));
+  char checksum[5];
+  checksumOf(body, checksum);
+  snprintf(out, ACK_LINE_SIZE, "%.14s*%s\n", body, checksum);
 }
 
 bool BridgeLineReader::push(char c) {

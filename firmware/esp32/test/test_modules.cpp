@@ -69,13 +69,9 @@ void vectorsFile() {
       std::cerr << "vector: " << row << std::endl;
     }
     CHECK_EQ(accepted, verdict != "bad");
-    if (verdict == "legacy") {
-      CHECK(!event.resendable);
-      CHECK_EQ(event.sinceMs, 0u);
-    }
   }
-  CHECK(seen["ok"] > 0 && seen["legacy"] > 0 && seen["bad"] > 0);
-  CHECK_EQ(seen.size(), 3u);
+  CHECK(seen["ok"] > 0 && seen["bad"] > 0);
+  CHECK_EQ(seen.size(), 2u);
 }
 
 void eventFields() {
@@ -90,7 +86,6 @@ void eventFields() {
   CHECK_EQ(event.ageMs, 842u);
   CHECK_EQ(event.accelG, 7.214);
   CHECK_EQ(event.sinceMs, 7010u);
-  CHECK(event.resendable);
 }
 
 void healthFields() {
@@ -156,6 +151,27 @@ void singleByteErrorsRejected() {
       CHECK(parse(damaged) == BridgeLineType::Invalid);
     }
   }
+}
+
+// The same bit flipped in two bytes leaves an XOR unchanged.
+void doubleBitErrorsRejected() {
+  const std::string line = eventLine(65537, 7010);
+  const size_t star = line.find('*');
+  for (size_t i = 0; i < star; i++) {
+    for (size_t j = i + 1; j < star; j++) {
+      std::string damaged = line;
+      damaged[i] = static_cast<char>(damaged[i] ^ 1);
+      damaged[j] = static_cast<char>(damaged[j] ^ 1);
+      CHECK(parse(damaged) == BridgeLineType::Invalid);
+    }
+  }
+}
+
+void checksumIsRequired() {
+  const std::string line = eventLine(65537, 7010);
+  CHECK(parse(line) == BridgeLineType::Event);
+  CHECK(parse(line.substr(0, line.find('*'))) == BridgeLineType::Invalid);
+  CHECK(parse("EVT,12,CRASH_CONFIRMED,1,-6.248718,106.840957,842,0.00,3.214") == BridgeLineType::Invalid);
 }
 
 void readerSplitsLines() {
@@ -242,16 +258,6 @@ void queueRemembersLast16Published() {
   CHECK(fresh.add(makeEvent(0)) == EnqueueResult::Queued);
 }
 
-void legacyEventsAreNeverResends() {
-  BridgeEvent legacy = {};
-  CHECK(parse("EVT,0,MANUAL,0,0.0,0.0,0,0.00,1.0", legacy) == BridgeLineType::Event);
-  EventQueue queue;
-  CHECK(queue.add(legacy) == EnqueueResult::Queued);
-  CHECK(queue.add(legacy) == EnqueueResult::Queued);
-  queue.markFrontPublished();
-  CHECK(queue.add(legacy) == EnqueueResult::Queued);
-}
-
 void resendCorrectsLateReceipt() {
   EventQueue queue;
   // Sent 5 s after the trigger, but read out of the UART buffer 3 s late.
@@ -325,6 +331,8 @@ int main(int argc, char **argv) {
       {"bad numbers are rejected", badNumbersRejected},
       {"a position off the earth is not marked valid", offEarthPositionIsNotValid},
       {"single bit errors are rejected", singleByteErrorsRejected},
+      {"double bit errors are rejected", doubleBitErrorsRejected},
+      {"a checksum is required", checksumIsRequired},
       {"reader splits lines", readerSplitsLines},
       {"reader drops an overlong line whole", readerDropsOverlongLineWhole},
       {"reader drops a line with noise in it", readerDropsLineWithNoise},
@@ -332,7 +340,6 @@ int main(int argc, char **argv) {
       {"queue drops the oldest when full", queueDropsOldestWhenFull},
       {"queue recognises resends", queueRecognisesResends},
       {"queue remembers the last 16 published", queueRemembersLast16Published},
-      {"events without checksum are never resends", legacyEventsAreNeverResends},
       {"a resend corrects a late receipt", resendCorrectsLateReceipt},
       {"trigger time", triggerTime},
       {"event JSON", eventJson},

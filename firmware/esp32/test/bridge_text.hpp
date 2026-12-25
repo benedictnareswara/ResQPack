@@ -6,12 +6,15 @@
 #include <string>
 
 inline std::string withChecksum(const std::string &body) {
-  unsigned checksum = 0;
+  unsigned crc = 0xFFFF;
   for (const char c : body) {
-    checksum ^= static_cast<unsigned char>(c);
+    for (int bit = 7; bit >= 0; bit--) {
+      const unsigned feedback = (crc >> 15 ^ static_cast<unsigned>(c) >> bit) & 1;
+      crc = (crc << 1 & 0xFFFF) ^ (feedback ? 0x1021 : 0);
+    }
   }
   char tail[8];
-  std::snprintf(tail, sizeof(tail), "*%02X", checksum & 0xFF);
+  std::snprintf(tail, sizeof(tail), "*%04X", crc);
   return body + tail;
 }
 

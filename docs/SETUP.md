@@ -199,7 +199,8 @@ vest on a hotspot anywhere shows up there without running anything locally.
 | Board missing from `pio device list` | USB-serial driver, or a charge-only USB cable. Try a different cable first — this is common |
 | ESP32 stuck at `WiFi: attempting connect...` | 5 GHz-only hotspot (enable Maximize Compatibility), or wrong values in `secrets.ini` |
 | ESP32 connects but dashboard shows nothing | Check `device_id` is not colliding with another board |
-| Mega prints `MPU6050 not found` | I2C wiring on pins 20/21, or missing common ground |
+| Mega prints `MPU: no answer`, or the vest chirps every 3 seconds | The crash sensor is not working. Check I2C wiring on pins 20/21 and the common ground |
+| Dashboard says `Vest controller not responding` | The ESP32 gets nothing valid from the Mega. Check the UART wires, and flash both boards from the same version |
 | GPS never gets a fix | Indoors. Go outside and allow several minutes on a cold start |
 | Upload to Mega fails | Wrong port — pass `--upload-port` explicitly |
 | Garbage characters in serial monitor | Baud mismatch — both boards are 115200 |

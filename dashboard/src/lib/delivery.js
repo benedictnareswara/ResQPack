@@ -9,6 +9,15 @@ export const SAME_TRIGGER_MS = 30 * 1000;
 // How long a repeated seq counts as a redelivery when neither side has a usable clock.
 export const UNCLOCKED_REPEAT_MS = 2 * 60 * 1000;
 
+// The Mega resends an unacknowledged line for as long as it is powered, so a boot-unique seq
+// stays a redelivery for this long after its last copy. It does expire, because a replaced
+// Mega counts its boots from the start again.
+export const BOOT_UNIQUE_REPEAT_MS = 6 * 60 * 60 * 1000;
+
+// A replay of an unseen crash alarms if it was triggered this recently. Older ones alarm only
+// if they happened while this page was open, so opening a dashboard later stays quiet.
+export const RECENT_TRIGGER_MS = 10 * 60 * 1000;
+
 // Newer Mega firmware puts a boot counter in the upper 16 bits of seq. Anything below this
 // comes from firmware that restarts at 0 on every power-up, where a repeated seq means little.
 export const FIRST_BOOT_UNIQUE_SEQ = 0x10000;
@@ -27,36 +36,38 @@ const isSameEvent = (record, incident, { retained, arrivalMs }) => {
     // firmware does resend lines, but its seq is unique across boots.
     if (!(incident.seq >= FIRST_BOOT_UNIQUE_SEQ)) return false;
   }
-  if (record.tsMs !== null && incident.tsMs !== null) {
-    return Math.abs(incident.tsMs - record.tsMs) <= SAME_TRIGGER_MS;
+  const sinceSeenMs = arrivalMs - record.seenMs;
+  const bothClocked = record.tsMs !== null && incident.tsMs !== null;
+  if (bothClocked && Math.abs(incident.tsMs - record.tsMs) <= SAME_TRIGGER_MS) return true;
+  if (incident.seq >= FIRST_BOOT_UNIQUE_SEQ) {
+    // Nothing triggered after the last copy arrived can be a resend of it.
+    const triggeredSince =
+      incident.tsMs !== null && incident.tsMs - record.seenMs > UNCLOCKED_REPEAT_MS;
+    return !triggeredSince && sinceSeenMs <= BOOT_UNIQUE_REPEAT_MS;
   }
-  // No evidence either way. A replay is most likely the event already stored; a live message
-  // long after it is treated as a new crash, because a repeated alarm beats a missed one.
-  return retained || arrivalMs - record.seenMs <= UNCLOCKED_REPEAT_MS;
+  if (bothClocked) return false;
+  // No evidence either way. A live message long after the stored event is treated as a new
+  // crash, because a repeated alarm beats a missed one. A replay is most likely the stored
+  // event, but it is only matched to one that is on screen, or a new crash could stay hidden.
+  if (sinceSeenMs <= UNCLOCKED_REPEAT_MS) return true;
+  return retained && !record.resolved && !record.legacy;
 };
 
 // kind:
-//   new       live and unseen, must alarm
+//   new       unseen, and live or recent enough: must alarm
 //   duplicate another copy of `record`
-//   retained  unseen, but replayed by the broker: list it without alarming
-//   stale     a replay older than what this device has already reported: history only
-export const classifyDelivery = (ledger, incident, { retained, arrivalMs }) => {
+//   retained  unseen, but an old event replayed by the broker: list it without alarming
+export const classifyDelivery = (ledger, incident, { retained, arrivalMs, loadedMs }) => {
   const key = incidentKey(incident);
   const record = ledger.findLast(
     (known) => known.key === key && isSameEvent(known, incident, { retained, arrivalMs }),
   );
   if (record) return { kind: "duplicate", record };
-  if (!retained) return { kind: "new", record: null };
 
-  const isStale =
+  const isRecent =
     incident.tsMs !== null &&
-    ledger.some(
-      (known) =>
-        known.deviceId === incident.deviceId &&
-        known.tsMs !== null &&
-        known.tsMs - incident.tsMs > SAME_TRIGGER_MS,
-    );
-  return { kind: isStale ? "stale" : "retained", record: null };
+    (incident.tsMs > loadedMs || arrivalMs - incident.tsMs <= RECENT_TRIGGER_MS);
+  return { kind: !retained || isRecent ? "new" : "retained", record: null };
 };
 
 export const recordDelivery = (ledger, record) => {
@@ -88,6 +99,8 @@ export const ledgerFromHistory = (history) => {
       seenMs: entry.seenMs,
       anchorMs: entry.anchorMs,
       resolved: false,
+      // Written by a dashboard that did not store whether anyone had seen the alert.
+      legacy: typeof entry.acknowledged !== "boolean",
     });
   });
   return ledger;

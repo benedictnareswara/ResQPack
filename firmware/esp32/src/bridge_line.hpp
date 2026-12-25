@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 static const size_t BRIDGE_LINE_SIZE = 180;
-static const size_t ACK_LINE_SIZE = 20;
+static const size_t ACK_LINE_SIZE = 24;
 
 struct BridgeEvent {
   uint32_t seq;
@@ -20,7 +20,6 @@ struct BridgeEvent {
   double accelG;
   uint32_t sinceMs;     // From the trigger to receivedMs.
   uint32_t receivedMs;  // Filled in by the caller; the parser has no clock.
-  bool resendable;      // False for the old format without a checksum.
 };
 
 struct BridgeHealth {
@@ -33,7 +32,7 @@ enum class BridgeLineType { Invalid, Event, Health };
 // On success, only the output that matches the returned type is written.
 BridgeLineType parseBridgeLine(const char *line, BridgeEvent &event, BridgeHealth &health);
 
-// Writes "ACK,<seq>*HH\n". `out` must hold ACK_LINE_SIZE bytes.
+// Writes "ACK,<seq>*HHHH\n". `out` must hold ACK_LINE_SIZE bytes.
 void formatAck(uint32_t seq, char *out);
 
 // Collects UART bytes into lines. A line that is too long or contains a byte that

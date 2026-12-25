@@ -66,6 +66,7 @@ export const parseHistory = (json) => {
       receivedMs: finiteOrNull(entry.receivedMs),
       seenMs: finiteOrNull(entry.seenMs) ?? anchorMs,
       accelG: finiteOrNull(entry.accelG),
+      ageMs: finiteOrNull(entry.ageMs),
     };
   });
 };

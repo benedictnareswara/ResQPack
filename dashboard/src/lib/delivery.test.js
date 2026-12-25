@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { classifyDelivery, incidentKey, ledgerFromHistory, recordDelivery } from "./delivery.js";
+import {
+  BOOT_UNIQUE_REPEAT_MS,
+  RECENT_TRIGGER_MS,
+  classifyDelivery,
+  incidentKey,
+  ledgerFromHistory,
+  recordDelivery,
+} from "./delivery.js";
 
 const T0 = 1_790_000_000_000;
 const HOUR = 3_600_000;
@@ -25,8 +32,8 @@ const known = (over = {}) => {
     ...over,
   };
 };
-const kind = (ledger, incident, arrivalMs = T0, retained = false) =>
-  classifyDelivery(ledger, incident, { retained, arrivalMs }).kind;
+const kind = (ledger, incident, arrivalMs = T0, retained = false, loadedMs = arrivalMs) =>
+  classifyDelivery(ledger, incident, { retained, arrivalMs, loadedMs }).kind;
 
 describe("seq reused after a vest reboot (older firmware)", () => {
   it("alarms when the same seq carries a later trigger time", () => {
@@ -79,23 +86,73 @@ describe("redelivery", () => {
 
   it("finds the right record when one seq was used in several boots", () => {
     const ledger = [known({ id: 1 }), known({ id: 2, tsMs: T0 + HOUR, receivedMs: 5 })];
-    const { record } = classifyDelivery(ledger, crash(), { retained: true, arrivalMs: T0 });
+    const { record } = classifyDelivery(ledger, crash(), {
+      retained: true,
+      arrivalMs: T0,
+    });
     expect(record.id).toBe(1);
   });
 });
 
+describe("resends of a boot-unique seq", () => {
+  const ledger = [known({ seq: BOOT_2 })];
+  const resend = (over) => crash({ seq: BOOT_2, receivedMs: 8_000, ...over });
+
+  it("matches for hours after the last copy, whatever the gateway clock did", () => {
+    expect(kind(ledger, resend({ tsMs: T0 + 40_000 }), T0 + 60_000)).toBe("duplicate");
+    expect(kind(ledger, resend({ tsMs: null }), T0 + 3 * HOUR)).toBe("duplicate");
+    const unclocked = [known({ seq: BOOT_2, tsMs: null })];
+    expect(kind(unclocked, resend({ tsMs: T0 - 900 }), T0 + 3 * HOUR)).toBe("duplicate");
+  });
+
+  it("counts the window from the last copy, not the first", () => {
+    const seenMs = T0 + BOOT_UNIQUE_REPEAT_MS;
+    const later = resend({ tsMs: null });
+    expect(kind([known({ seq: BOOT_2, seenMs })], later, seenMs + HOUR)).toBe("duplicate");
+    expect(kind(ledger, later, seenMs + HOUR)).toBe("new");
+  });
+
+  it("alarms when a replaced Mega reuses the seq for a later trigger", () => {
+    expect(kind(ledger, resend({ tsMs: T0 + HOUR }), T0 + HOUR)).toBe("new");
+  });
+});
+
+describe("replays of an unseen event", () => {
+  const replay = (tsMs, arrivalMs, loadedMs) =>
+    kind([], crash({ tsMs }), arrivalMs, true, loadedMs);
+
+  it("alarms if it was triggered in the last ten minutes", () => {
+    expect(replay(T0, T0 + RECENT_TRIGGER_MS)).toBe("new");
+    expect(replay(T0, T0 + RECENT_TRIGGER_MS + 1)).toBe("retained");
+  });
+
+  it("alarms however late if it was triggered while the page was open", () => {
+    expect(replay(T0, T0 + 4 * HOUR, T0 - 1)).toBe("new");
+    expect(replay(T0, T0 + 4 * HOUR, T0 + 1)).toBe("retained");
+  });
+
+  it("stays silent without a trusted trigger time", () => {
+    expect(replay(null, T0, T0 - HOUR)).toBe("retained");
+  });
+
+  it("is listed even if the vest has reported something newer or far in the future", () => {
+    for (const ahead of [HOUR, 1000 * HOUR]) {
+      const ledger = [known({ seq: 7, tsMs: T0 + ahead })];
+      expect(kind(ledger, crash({ seq: 6 }), T0 + HOUR, true)).toBe("retained");
+    }
+  });
+
+  it("is not taken for a resolved or legacy event without clock evidence", () => {
+    const bare = { tsMs: null, receivedMs: null };
+    for (const over of [{ resolved: true }, { legacy: true }]) {
+      const ledger = [known({ ...bare, ...over })];
+      expect(kind(ledger, crash(bare), T0 + HOUR, true)).toBe("retained");
+      expect(kind(ledger, crash(bare), T0 + 10_000, true)).toBe("duplicate");
+    }
+  });
+});
+
 describe("other deliveries", () => {
-  it("lists an unseen retained event without calling it new", () => {
-    expect(kind([], crash(), T0, true)).toBe("retained");
-    expect(kind([known()], crash({ tsMs: T0 + HOUR, receivedMs: 5 }), T0, true)).toBe("retained");
-  });
-
-  it("calls a replay older than the device's latest event stale", () => {
-    const ledger = [known({ seq: 7, tsMs: T0 + HOUR })];
-    expect(kind(ledger, crash({ seq: 6 }), T0 + HOUR, true)).toBe("stale");
-    expect(kind(ledger, crash({ deviceId: "other" }), T0 + HOUR, true)).toBe("retained");
-  });
-
   it("still alarms for a live event that was queued behind a newer one", () => {
     const ledger = [known({ seq: 7, tsMs: T0 + HOUR })];
     expect(kind(ledger, crash({ seq: 6 }), T0 + HOUR)).toBe("new");
@@ -111,6 +168,11 @@ describe("other deliveries", () => {
 
 describe("ledgerFromHistory", () => {
   const entry = (id, over = {}) => ({ ...known({ id }), status: "CRASH_CONFIRMED", ...over });
+
+  it("marks entries that never stored an acknowledgement as legacy", () => {
+    const history = [entry(2, { acknowledged: false }), entry(1)];
+    expect(ledgerFromHistory(history).map((r) => r.legacy)).toEqual([true, false]);
+  });
 
   it("marks only the incident a RESOLVED entry names", () => {
     const history = [

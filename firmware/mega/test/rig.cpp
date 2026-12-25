@@ -152,6 +152,10 @@ bool i2cReadBytes(uint8_t address, uint8_t reg, uint8_t *buffer, uint8_t length)
   if (!mpu.wired || address != mpu.address) {
     return false;
   }
+  if (mpu.everyOtherEmpty && length > 1 && ++mpu.reads % 2 == 0) {
+    memset(buffer, 0, length);
+    return true;
+  }
   memcpy(buffer, &mpu.reg[reg], length);
   return true;
 }
@@ -175,8 +179,8 @@ void FakeEsp32::step() {
     events.push_back(line);
     const std::string ack = "ACK," + field(line, 1);
     char text[32];
-    snprintf(text, sizeof(text), "%s*%02X\n", ack.c_str(),
-             xorChecksum(ack.data(), ack.data() + ack.size()));
+    snprintf(text, sizeof(text), "%s*%04X\n", ack.c_str(),
+             crc16(ack.data(), ack.data() + ack.size()));
     Serial2.rx.insert(Serial2.rx.end(), text, text + strlen(text));
   }
 }

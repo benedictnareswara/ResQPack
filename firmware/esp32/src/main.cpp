@@ -12,7 +12,8 @@ static const int BRIDGE_RX_PIN = 16;
 static const int BRIDGE_TX_PIN = 17;
 static const uint32_t BRIDGE_BAUD = 115200;
 // loop() can be stuck for about 23 s in one MQTT connect: 15 s for DNS, 3 s for TCP and
-// MQTT_TIMEOUT_MS for the broker's reply. The Mega sends at most some 5 KB in that time.
+// MQTT_TIMEOUT_MS for the broker's reply. The Mega sends at most some 6 KB in that time:
+// alerts are at least 5 s apart, so only a few are in their once-a-second phase.
 static const size_t BRIDGE_RX_BUFFER_SIZE = 8192;
 // The Mega reports its health every 10 s, so this allows two lost lines.
 static const uint32_t MEGA_SILENT_MS = 30000;
@@ -310,9 +311,7 @@ void publishQueuedEvent() {
   printEvent(*event, "MQTT published");
   // Only here may the Mega forget the event. Until then a reset of this board loses
   // nothing, because the Mega keeps sending it.
-  if (event->resendable) {
-    sendAck(event->seq);
-  }
+  sendAck(event->seq);
   gEventQueue.markFrontPublished();
 }
 

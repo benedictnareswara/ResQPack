@@ -5,6 +5,7 @@ import { MAX_PAYLOAD_BYTES } from "../lib/packets.js";
 
 const RECONNECT_MS = 1000;
 const RECONNECT_MAX_MS = 10000;
+const SUBSCRIBE_TIMEOUT_MS = 8000;
 
 const BROKER_URLS = brokerUrlsFor(window.location.protocol);
 
@@ -26,8 +27,9 @@ export function useMqtt(onMessage) {
     let reconnectTimer = null;
     let failures = 0;
     // One ID for the life of the page, with a persistent session and QoS 1: a crash published
-    // while this page was reconnecting is then delivered live afterwards. Without the session
-    // it would only come back as a retained replay, which does not alarm.
+    // while this page was reconnecting is then delivered live afterwards. If the session is
+    // lost, only the last event of each vest comes back, as a retained replay, and it alarms
+    // only if its trigger time shows that it is recent.
     const clientId = `resqpack-web-${Math.random().toString(16).slice(2, 12)}`;
     const subscribedBrokers = new Set();
 
@@ -72,7 +74,14 @@ export function useMqtt(onMessage) {
           return;
         }
         subscribed = true;
+        // A broker that accepts the connection but never confirms the subscription would leave
+        // this page deaf, with nothing on the socket to report it.
+        const timeout = window.setTimeout(() => {
+          console.warn(`[ResQPack] ${url} did not confirm the subscription`);
+          retry(index + 1);
+        }, SUBSCRIBE_TIMEOUT_MS);
         client.subscribe(MQTT_TOPIC_FILTERS, { qos: 1 }, (err) => {
+          window.clearTimeout(timeout);
           if (stopped || retryScheduled) return;
           if (err) {
             console.warn("[ResQPack] MQTT subscribe failed:", err);
