@@ -1,315 +1,189 @@
-// Entry point. Samples the accelerometer every 100 ms and watches for the crash
-// pattern: a spike past GFORCE_SPIKE_THRESHOLD_G followed by a stop under
-// GFORCE_STOP_THRESHOLD_G within GFORCE_SPIKE_WINDOW_MS. A match drives the
-// safety state machine, which owns the buzzer, the cancel window and publishing.
+// Entry point. Samples the accelerometer at 200 Hz, hands each sample to the crash
+// detector, and passes its verdicts and the button to the safety state machine,
+// which decides about the alarm and about publishing.
+//
+// Nothing in loop() may wait, because a late sample is a missed impact. There is no
+// watchdog: the stock Mega bootloader can leave it running and reset forever.
 #include <Arduino.h>
+#include <math.h>
 
 #include "app_config.hpp"
-#include "bridge_protocol.hpp"
+#include "bridge_link.hpp"
 #include "button_input.hpp"
+#include "crash_detector.hpp"
 #include "gps_parser.hpp"
-#include "i2c_bitbang.hpp"
 #include "mpu6050.hpp"
 #include "safety_fsm.hpp"
 #include "types.hpp"
 
 namespace {
 
-// Timing state for MPU polling
-unsigned long gLastMpuReadMs = 0;
+uint32_t gLastSampleMs = 0;
+uint32_t gLastChirpMs = 0;
+uint32_t gLastLogMs = 0;
+AccelG gAccel = {0.0f, 0.0f, 0.0f};
+float gAccelMagnitudeG = 0.0f;
 
-// G-force spike → stop crash detection state
-bool gSpikeActive = false;
-unsigned long gSpikeDetectedMs = 0;
-float gSpikeAccelG = 0.0f;
-
-// Magnitude actually reported to the ESP32. It tracks the live reading, but latches
-// to the spike peak once a crash pattern completes and holds it until the alert is
-// cleared. Without the latch we would publish the resting ~1g sampled 5 seconds
-// after impact, since the FSM only emits once the cancel window expires.
-float gReportAccelG = 0.0f;
-bool gCrashPeakLatched = false;
-
-void setBuzzer(bool enabled) {
-  if (enabled) {
-    tone(BUZZER_PIN, BUZZER_TONE_HZ);
+void setAlarm(bool on) {
+  if (on) {
+    tone(BUZZER_PIN, ALARM_TONE_HZ);
   } else {
     noTone(BUZZER_PIN);
-    digitalWrite(BUZZER_PIN, LOW);
   }
 }
 
-// Evaluates the two-phase crash pattern:
-// Phase 1: Detect a G-force spike above GFORCE_SPIKE_THRESHOLD_G
-// Phase 2: Within GFORCE_SPIKE_WINDOW_MS, detect a drop below
-// GFORCE_STOP_THRESHOLD_G Returns true when the full spike→stop pattern
-// completes (i.e., crash detected).
-bool evaluateCrashPattern(float accelMagnitudeG) {
-  if (!gSpikeActive) {
-    if (accelMagnitudeG < GFORCE_SPIKE_THRESHOLD_G) {
-      return false;
+// Returns true when the detector reports a crash.
+bool sampleAccelerometer(uint32_t now, Impact &impact) {
+  if (now - gLastSampleMs < MPU_SAMPLE_INTERVAL_MS) {
+    return false;
+  }
+  gLastSampleMs = now;
+
+  if (!sampleMpu6050(gAccel, now)) {
+    if (!isMpuHealthy()) {
+      gAccelMagnitudeG = 0.0f;
     }
-    gSpikeActive = true;
-    gSpikeDetectedMs = millis();
-    gSpikeAccelG = accelMagnitudeG;
-    Serial.print("SPIKE detected: ");
-    Serial.print(accelMagnitudeG, 3);
-    Serial.println("g");
     return false;
   }
-
-  // Phase 2: spike is active — check for sudden stop within time window
-  const unsigned long elapsed = millis() - gSpikeDetectedMs;
-
-  if (elapsed > GFORCE_SPIKE_WINDOW_MS) {
-    gSpikeActive = false;
-    Serial.print("SPIKE expired: no stop within ");
-    Serial.print(GFORCE_SPIKE_WINDOW_MS);
-    Serial.println("ms, resetting");
-    return false;
-  }
-
-  if (accelMagnitudeG > GFORCE_STOP_THRESHOLD_G) {
-    return false;
-  }
-
-  // Spike followed by sudden stop within window → CRASH
-  gSpikeActive = false;
-  // Detection keeps running while an alert is pending, so a second, weaker pattern can
-  // complete before the FSM publishes. Keep the largest peak seen during the alert —
-  // the reported figure is meant to describe the impact, not the most recent jolt.
-  if (!gCrashPeakLatched || gSpikeAccelG > gReportAccelG) {
-    gReportAccelG = gSpikeAccelG;
-  }
-  gCrashPeakLatched = true;
-  Serial.print("CRASH pattern: spike=");
-  Serial.print(gSpikeAccelG, 3);
-  Serial.print("g -> stop=");
-  Serial.print(accelMagnitudeG, 3);
-  Serial.print("g in ");
-  Serial.print(elapsed);
-  Serial.println("ms");
-  return true;
+  gAccelMagnitudeG =
+      sqrtf(gAccel.x * gAccel.x + gAccel.y * gAccel.y + gAccel.z * gAccel.z);
+  return updateCrashDetector(gAccel.x, gAccel.y, gAccel.z, now, impact);
 }
 
-void logMpuData(const MpuRawData &data, float accelMagnitudeG,
-                bool crashTrigger) {
-  Serial.print("ACC:");
-  Serial.print(data.ax);
-  Serial.print(',');
-  Serial.print(data.ay);
-  Serial.print(',');
-  Serial.print(data.az);
-
-  Serial.print(" G:");
-  Serial.print(data.gx);
-  Serial.print(',');
-  Serial.print(data.gy);
-  Serial.print(',');
-  Serial.print(data.gz);
-
-  Serial.print(" T:");
-  Serial.print(rawTempToC(data.temp), 1);
-
-  Serial.print(" |g|:");
-  Serial.print(accelMagnitudeG, 3);
-
-  if (gSpikeActive) {
-    Serial.print(" SPK:");
-    Serial.print(gSpikeAccelG, 3);
-    Serial.print("/");
-    Serial.print(millis() - gSpikeDetectedMs);
-    Serial.print("ms");
-  }
-
-  if (crashTrigger) {
-    Serial.print(" CRASH!");
-  }
-
-  Serial.print(" GPS:");
-  if (hasFreshFix()) {
-    const GpsFix &fix = getLatestFix();
-    Serial.print(fix.latitude, 6);
-    Serial.print(',');
-    Serial.println(fix.longitude, 6);
-  } else {
-    Serial.println("--");
-  }
-}
-
-void handleMpuNotReady() {
-  static unsigned long lastMsgMs = 0;
-  digitalWrite(LED_PIN, (millis() / 250) % 2);
-  if (millis() - lastMsgMs < 1000) {
+// Tells the rider that crashes are not being detected. An alert always has the
+// buzzer to itself.
+void updateFaultChirp(uint32_t now) {
+  if (isMpuHealthy() || getAlertState() != ALERT_STANDBY ||
+      now - gLastChirpMs < FAULT_CHIRP_INTERVAL_MS) {
     return;
   }
-  lastMsgMs = millis();
-  Serial.println("MPU not ready. Fix wiring/address and press RESET.");
+  gLastChirpMs = now;
+  tone(BUZZER_PIN, FAULT_CHIRP_HZ, FAULT_CHIRP_MS);
+}
+
+// Slow blink: running. Fast blink: no accelerometer.
+void updateLed(uint32_t now) {
+  digitalWrite(LED_PIN, (now / (isMpuHealthy() ? 500 : 125)) % 2);
+}
+
+void logStatus(uint32_t now) {
+  constexpr int LONGEST_LINE = 90;
+  if (now - gLastLogMs < LOG_INTERVAL_MS || Serial.availableForWrite() < LONGEST_LINE) {
+    return;
+  }
+  gLastLogMs = now;
+
+  Serial.print("ACC ");
+  Serial.print(gAccel.x, 2);
+  Serial.print(' ');
+  Serial.print(gAccel.y, 2);
+  Serial.print(' ');
+  Serial.print(gAccel.z, 2);
+  Serial.print(" |g| ");
+  Serial.print(gAccelMagnitudeG, 2);
+  Serial.print(isMpuHealthy() ? " MPU ok" : " MPU FAULT");
+  Serial.print(hasFreshFix() ? " GPS fix" : " GPS --");
+  if (getAlertState() == ALERT_PENDING) {
+    Serial.print(" cancel_ms ");
+    Serial.print(getPendingRemainingMs());
+  }
+  Serial.println();
 }
 
 #if ENABLE_SERIAL_TEST_COMMANDS
 
 const char *alertStateName(AlertState state) {
   switch (state) {
-  case ALERT_STANDBY:
-    return "STANDBY";
-  case ALERT_CRASH_PENDING:
-    return "CRASH_PENDING";
-  case ALERT_CRASH_CONFIRMED:
-    return "CRASH_CONFIRMED";
-  default:
-    return "UNKNOWN";
+    case ALERT_STANDBY:
+      return "STANDBY";
+    case ALERT_PENDING:
+      return "PENDING";
+    case ALERT_CONFIRMED:
+      return "CONFIRMED";
   }
+  return "";
 }
 
 void printFsmState() {
   const AlertState state = getAlertState();
   Serial.print("TEST STATE: ");
   Serial.print(alertStateName(state));
-  if (state == ALERT_CRASH_PENDING) {
-    Serial.print(" source=");
-    Serial.print(getPendingSource() == PENDING_SOURCE_MANUAL ? "MANUAL" : "CRASH");
-    Serial.print(" remaining_ms=");
-    Serial.print(getPendingRemainingMs());
+  if (state != ALERT_STANDBY) {
+    Serial.print(getAlertSource() == ALERT_SOURCE_CRASH ? " CRASH" : " MANUAL");
   }
-  Serial.print(" report_g=");
-  Serial.print(gReportAccelG, 3);
-  Serial.print(" mpu=");
-  Serial.print(isMpuReady() ? "ready" : "not_ready");
-  Serial.print(" gps=");
-  Serial.println(hasFreshFix() ? "fix" : "no_fix");
+  Serial.print(" remaining_ms=");
+  Serial.println(getPendingRemainingMs());
 }
 
-// Drains the console and reports what was asked for. Returns true for an injected
-// crash trigger; sets outButtonEdge for an injected press. Several 'b' characters in
-// one read collapse into a single edge, which is what a real button can produce.
-bool pollSerialTestCommands(bool &outButtonEdge) {
-  bool injectedCrash = false;
-
+// Drains the console. Several 'b' characters in one read collapse into a single
+// press, which is what a real button can produce.
+void pollSerialTestCommands(bool &buttonPressed, bool &crashed, Impact &impact) {
   while (Serial.available() > 0) {
     switch (static_cast<char>(Serial.read())) {
-    case 'c':
-    case 'C':
-      injectedCrash = true;
-      Serial.println("TEST: injected crash trigger");
-      break;
-    case 'b':
-    case 'B':
-      outButtonEdge = true;
-      Serial.println("TEST: injected button press");
-      break;
-    case 's':
-    case 'S':
-      printFsmState();
-      break;
-    case '\r':
-    case '\n':
-    case ' ':
-      break;
-    default:
-      Serial.println("TEST: c=inject crash  b=inject button  s=print state");
-      break;
+      case 'c':
+      case 'C':
+        crashed = true;
+        impact = {TEST_INJECTED_CRASH_G, millis()};
+        Serial.println("TEST: injected crash");
+        break;
+      case 'b':
+      case 'B':
+        buttonPressed = true;
+        Serial.println("TEST: injected button press");
+        break;
+      case 's':
+      case 'S':
+        printFsmState();
+        break;
+      case '\r':
+      case '\n':
+      case ' ':
+        break;
+      default:
+        Serial.println("TEST: c=inject crash  b=inject button  s=print state");
+        break;
     }
   }
-
-  return injectedCrash;
 }
 
-#endif // ENABLE_SERIAL_TEST_COMMANDS
+#endif  // ENABLE_SERIAL_TEST_COMMANDS
 
-} // namespace
+}  // namespace
 
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  setBuzzer(false);
 
   Serial.begin(115200);
   Serial1.begin(GPS_BAUD);
   Serial2.begin(BRIDGE_BAUD);
-  i2cInit();
 
   initButtonInput();
-  initSafetyStateMachine();
+  initBridgeLink();
 
-  delay(300);
-  Serial.println("ResQPack: Arduino Mega 2560 R3 + MPU6050 bring-up");
-  Serial.print("Crash: spike>=");
-  Serial.print(GFORCE_SPIKE_THRESHOLD_G, 1);
-  Serial.print("g stop<=");
-  Serial.print(GFORCE_STOP_THRESHOLD_G, 1);
-  Serial.print("g in ");
-  Serial.print(GFORCE_SPIKE_WINDOW_MS);
-  Serial.println("ms | Cancel: 5s");
-
+  delay(300);  // the MPU6050 and GPS power up more slowly than the Mega
+  Serial.println("ResQPack: Arduino Mega 2560 + MPU6050");
 #if ENABLE_SERIAL_TEST_COMMANDS
-  Serial.println("Test console: c=inject crash  b=inject button  s=print state");
+  Serial.println("BENCH BUILD, do not wear: c=inject crash  b=inject button  s=print state");
 #endif
-
-  initMpu6050();
 }
 
 void loop() {
+  const uint32_t now = millis();
+
   processGpsStream();
   bool buttonPressed = detectButtonPressedEdge();
-  bool injectedCrash = false;
-
+  Impact impact = {0.0f, 0};
+  bool crashed = sampleAccelerometer(now, impact);
 #if ENABLE_SERIAL_TEST_COMMANDS
-  injectedCrash = pollSerialTestCommands(buttonPressed);
+  pollSerialTestCommands(buttonPressed, crashed, impact);
 #endif
 
-  // Back in standby means the previous alert was cleared, so stop holding its peak.
-  if (getAlertState() == ALERT_STANDBY) {
-    gCrashPeakLatched = false;
-  }
-
-#if ENABLE_SERIAL_TEST_COMMANDS
-  // Latch a plausible peak so an injected crash publishes the same shape of payload
-  // a real one does. Must follow the standby reset above or it would be cleared.
-  if (injectedCrash) {
-    gReportAccelG = TEST_INJECTED_CRASH_G;
-    gCrashPeakLatched = true;
-  }
-#endif
-
-  // This call owns the button edge, and runs every iteration so the countdown and
-  // button handling work at full rate rather than only on MPU sample ticks. It also
-  // carries the console-injected trigger, which must work with no MPU attached.
-  updateSafetyStateMachine(buttonPressed, injectedCrash, gReportAccelG, setBuzzer,
-                           publishBridgeEvent);
-
-  if (!isMpuReady()) {
-    handleMpuNotReady();
-    return;
-  }
-
-  if (millis() - gLastMpuReadMs < MPU_SAMPLE_INTERVAL_MS) {
-    return;
-  }
-  gLastMpuReadMs = millis();
-
-  MpuRawData data;
-  if (!readMpuRaw(data)) {
-    Serial.println("MPU read failed (I2C).");
-    return;
-  }
-
-  digitalWrite(LED_PIN, !digitalRead(LED_PIN));
-  const float accelMagnitudeG = computeAccelMagnitudeG(data);
-  if (!gCrashPeakLatched) {
-    gReportAccelG = accelMagnitudeG;
-  }
-
-  // Latches gReportAccelG to the spike peak when the pattern completes.
-  const bool crashTrigger = evaluateCrashPattern(accelMagnitudeG);
-
-  // Deliberately passes false for the button: the edge was already consumed by the
-  // call above, and this second call exists only to deliver the accelerometer trigger.
-  // Passing it again would apply one press twice in a single iteration — starting a
-  // countdown and instantly cancelling it, or re-arming one just as it was cleared.
-  updateSafetyStateMachine(false, crashTrigger, gReportAccelG, setBuzzer,
-                           publishBridgeEvent);
-
-  logMpuData(data, accelMagnitudeG, crashTrigger);
+  updateSafetyStateMachine(buttonPressed, crashed ? &impact : nullptr, gAccelMagnitudeG,
+                           setAlarm, queueBridgeEvent);
+  updateBridgeLink(isMpuHealthy());
+  updateFaultChirp(now);
+  updateLed(now);
+  logStatus(now);
 }

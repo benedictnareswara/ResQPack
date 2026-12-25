@@ -1,58 +1,74 @@
-// Wire format - frozen contract, and the only writer to Serial2. Builds the CSV
-// line the ESP32's parseEventLine() expects; the field order, field count and
-// separator are all part of that contract, so changing any of them means
-// changing the ESP32 firmware and the dashboard in the same commit.
-// See docs/PROTOCOL.md.
+// Coordinates and acceleration are printed from integers: avr-libc's printf has no
+// %f, and an AVR float cannot hold a longitude to six decimals.
 #include "bridge_protocol.hpp"
 
-#include "gps_parser.hpp"
+#include <stdio.h>
+#include <string.h>
+
+#include "line_checksum.hpp"
 
 namespace {
-uint32_t gBridgeSequence = 0;
+
+struct SplitDegrees {
+  const char *sign;
+  long whole;
+  long millionths;
+};
+
+SplitDegrees splitDegrees(int32_t valueE6) {
+  const int32_t magnitude = valueE6 < 0 ? -valueE6 : valueE6;
+  return {valueE6 < 0 ? "-" : "", static_cast<long>(magnitude / 1000000),
+          static_cast<long>(magnitude % 1000000)};
 }
 
-void publishBridgeEvent(const char *eventType, float tiltDeg, float accelMagnitudeG) {
-  const bool freshFix = hasFreshFix();
-  const GpsFix &fix = getLatestFix();
-  const unsigned long ageMs = freshFix ? (millis() - fix.updatedMs) : 0;
+size_t closeLine(char (&line)[BRIDGE_LINE_SIZE], int length) {
+  const unsigned int checksum = crc16(line, line + length);
+  return length + snprintf(line + length, sizeof(line) - length, "*%04X\n", checksum);
+}
 
-  // CSV event format for ESP32 parser (DO NOT MODIFY without updating docs/PROTOCOL.md):
-  // EVT,<seq>,<event>,<valid>,<lat>,<lon>,<age_ms>,<tilt_deg>,<accel_g>
-  Serial2.print("EVT,");
-  Serial2.print(gBridgeSequence++);
-  Serial2.print(',');
-  Serial2.print(eventType);
-  Serial2.print(',');
-  Serial2.print(freshFix ? 1 : 0);
-  Serial2.print(',');
-  Serial2.print(fix.latitude, 6);
-  Serial2.print(',');
-  Serial2.print(fix.longitude, 6);
-  Serial2.print(',');
-  Serial2.print(ageMs);
-  Serial2.print(',');
-  Serial2.print(tiltDeg, 2);
-  Serial2.print(',');
-  Serial2.println(accelMagnitudeG, 3);
+}  // namespace
 
-  Serial.print("ESP TX EVT=");
-  Serial.print(eventType);
-  Serial.print(" seq=");
-  Serial.print(gBridgeSequence - 1);
-  Serial.print(" gps_valid=");
-  Serial.print(freshFix ? 1 : 0);
-  Serial.print(" lat=");
-  Serial.print(fix.latitude, 6);
-  Serial.print(" lon=");
-  Serial.print(fix.longitude, 6);
-  Serial.print(" age_ms=");
-  Serial.print(ageMs);
-  Serial.print(" tilt_deg=");
-  Serial.print(tiltDeg, 2);
-  Serial.print(" accel_g=");
-  Serial.println(accelMagnitudeG, 3);
+size_t formatEventLine(char (&line)[BRIDGE_LINE_SIZE], const BridgeEvent &event,
+                       uint32_t sinceMs) {
+  const SplitDegrees lat = splitDegrees(event.latitudeE6);
+  const SplitDegrees lon = splitDegrees(event.longitudeE6);
+  const unsigned long accelMilliG = static_cast<unsigned long>(event.accelG * 1000.0f + 0.5f);
 
-  if (!freshFix) {
-    Serial.println("ESP TX NOTE: GPS fix not fresh/valid; sent valid=0 with last known coordinates");
+  // The tilt field is part of the format but has never been measured.
+  const int length = snprintf(
+      line, sizeof(line), "EVT,%lu,%s,%d,%s%ld.%06ld,%s%ld.%06ld,%lu,0.00,%lu.%03lu,%lu",
+      static_cast<unsigned long>(event.seq), event.type, event.gpsValid ? 1 : 0, lat.sign,
+      lat.whole, lat.millionths, lon.sign, lon.whole, lon.millionths,
+      static_cast<unsigned long>(event.fixAgeMs), accelMilliG / 1000, accelMilliG % 1000,
+      static_cast<unsigned long>(sinceMs));
+  return closeLine(line, length);
+}
+
+size_t formatHealthLine(char (&line)[BRIDGE_LINE_SIZE], bool sensorOk, bool gpsFix) {
+  return closeLine(line, snprintf(line, sizeof(line), "HLT,%d,%d", sensorOk ? 1 : 0,
+                                  gpsFix ? 1 : 0));
+}
+
+bool parseAckLine(const char *line, uint32_t &seq) {
+  if (strncmp(line, "ACK,", 4) != 0 || !hasValidCrc(line)) {
+    return false;
   }
+
+  const char *digit = line + 4;
+  uint32_t value = 0;
+  if (*digit == '*') {
+    return false;
+  }
+  for (; *digit != '*'; digit++) {
+    if (*digit < '0' || *digit > '9') {
+      return false;
+    }
+    const uint8_t next = *digit - '0';
+    if (value > (UINT32_MAX - next) / 10) {
+      return false;
+    }
+    value = value * 10 + next;
+  }
+  seq = value;
+  return true;
 }

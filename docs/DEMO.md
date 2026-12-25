@@ -82,7 +82,7 @@ it fails to connect.
 Use the button rather than a real impact. It travels the identical path a crash does:
 
 1. Press the button once → buzzer on, 5-second cancel window starts (the Mega's serial monitor
-   prints a `COUNTDOWN` line each second).
+   shows `cancel_ms` counting down).
 2. **Do not press again.** Let the window expire.
 3. The Mega emits a `MANUAL` event; the ESP32 publishes it; the dashboard raises an incident.
 4. Press the button again to clear the buzzer.
@@ -90,7 +90,8 @@ Use the button rather than a real impact. It travels the identical path a crash 
 Pressing a second time *during* the window cancels locally and publishes nothing — that is
 intended behaviour, not a fault.
 
-If the button is not wired yet, the same flows can be driven from the Mega's serial monitor:
+If the button is not wired yet, flash the bench build (`pio run -e bench -t upload`) and drive the
+same flows from the Mega's serial monitor. Flash the normal build again before wearing the vest:
 `b` injects a press, `c` injects a crash trigger, `s` prints the current state and countdown.
 See "Serial test console" in `PROTOCOL.md`.
 
@@ -108,10 +109,11 @@ via the MQTT Last Will, or after 90 seconds without a heartbeat, whichever comes
   a measurement — the device did not know where it was.
 - **Timing** shows "since impact" once NTP has synced, and "since received" if it has not.
 - **A crash that happened while the dashboard was closed** still appears when you open it: the
-  latest event is published retained. It is labelled `restored` and deliberately does not sound
-  the alarm.
-- **Click "Enable alerts" once** per browser session. Browsers block audio and notifications
-  until a user gesture, so without it the dashboard is silent.
+  latest event is published retained. It is labelled `restored`. It sounds the alarm only if it
+  happened in the last 10 minutes.
+- **Click anywhere once** after opening the page. Browsers block sound until then. If an alarm is
+  being held back, an **Enable sound** button appears.
+- **The siren repeats** until someone acknowledges, resolves or mutes it.
 
 ## Troubleshooting
 
